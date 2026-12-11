@@ -67,9 +67,11 @@ jobs:
       - id: meta
         name: Build metadata
         run: |
-          echo "version=$(make -s print-version)" >> "$GITHUB_OUTPUT"
-          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          echo "date=$(TZ=UTC git log -1 --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd)" >> "$GITHUB_OUTPUT"
+          {
+            echo "version=$(make -s print-version)"
+            echo "commit=$(git rev-parse HEAD)"
+            echo "date=$(TZ=UTC git log -1 --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd)"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Build image
         uses: docker/build-push-action@v6

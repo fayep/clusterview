@@ -32,6 +32,8 @@ KUBECONFORM_VERSION ?= v0.7.0
 ESBUILD_VERSION ?= v0.28.2
 KIND_VERSION ?= v0.33.0
 GO_LICENSES_VERSION ?= v2.0.1
+SHELLCHECK_VERSION ?= v0.10.0
+SHELLCHECK ?= $(LOCALBIN)/shellcheck-$(SHELLCHECK_VERSION)
 KUBECTL_VERSION ?= v1.37.4
 
 .DEFAULT_GOAL := help
@@ -48,9 +50,10 @@ generate: $(CONTROLLER_GEN) ## Generate deepcopy code, CRD and ClusterRole from 
 	$(CONTROLLER_GEN) rbac:roleName=clusterview-manager paths=./internal/... output:rbac:artifacts:config=deploy/rbac
 
 .PHONY: lint
-lint: $(GOLANGCI_LINT) lint-manifests lint-licenses ## Lint Go (incl. gofmt/goimports), JS, workflows and manifests
+lint: $(GOLANGCI_LINT) $(SHELLCHECK) lint-manifests lint-licenses ## Lint Go (incl. gofmt/goimports), JS, shell, workflows and manifests
 	$(GOLANGCI_LINT) run ./...
-	go run github.com/rhysd/actionlint/cmd/actionlint@$(ACTIONLINT_VERSION)
+	$(SHELLCHECK) hack/*.sh hack/hooks/pre-commit
+	go run github.com/rhysd/actionlint/cmd/actionlint@$(ACTIONLINT_VERSION) -shellcheck=$(SHELLCHECK)
 	go run github.com/evanw/esbuild/cmd/esbuild@$(ESBUILD_VERSION) web/static/app.js --log-level=warning --log-override:empty-glob=silent > /dev/null
 
 .PHONY: lint-licenses
@@ -188,5 +191,10 @@ $(KIND):
 $(LOCALBIN)/kubectl:
 	@command -v kubectl >/dev/null || { mkdir -p $(LOCALBIN) && \
 		curl -fsSLo $@ https://dl.k8s.io/release/$(KUBECTL_VERSION)/bin/$$(go env GOOS)/$$(go env GOARCH)/kubectl && chmod +x $@; }
+# Pinned shellcheck, used directly and by actionlint, so lint results don't depend on whether
+# (or which) shellcheck is installed on the machine.
+$(SHELLCHECK):
+	mkdir -p $(LOCALBIN)
+	hack/install-shellcheck.sh $(SHELLCHECK_VERSION) $@
 $(GOLANGCI_LINT):
 	GOBIN=$(LOCALBIN) go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION)
