@@ -1,0 +1,318 @@
+package controller
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/envtest"
+	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+
+	cvv1 "github.com/example/clusterview/api/v1alpha1"
+	"github.com/example/clusterview/internal/cluster/clustertest"
+)
+
+// k8sClient talks directly to the envtest API server (not through the manager's cache).
+// Nil when envtest isn't running.
+var k8sClient client.Client
+
+// TestMain starts a real kube-apiserver + etcd (envtest) with the controller running against
+// it. Skipped with -short or when KUBEBUILDER_ASSETS is unset (set REQUIRE_ENVTEST=1, as CI
+// does, to turn the latter into a failure).
+func TestMain(m *testing.M) {
+	os.Exit(runMain(m))
+}
+
+func runMain(m *testing.M) int {
+	if os.Getenv("KUBEBUILDER_ASSETS") == "" || isShort() {
+		if os.Getenv("REQUIRE_ENVTEST") != "" {
+			fmt.Fprintln(os.Stderr, "REQUIRE_ENVTEST is set but KUBEBUILDER_ASSETS is empty; run `make test`")
+			return 1
+		}
+		return m.Run() // envtest tests skip themselves
+	}
+	ctrl.SetLogger(zap.New(zap.UseDevMode(true), zap.WriteTo(os.Stderr)))
+
+	env := &envtest.Environment{
+		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "deploy", "crd")},
+		ErrorIfCRDPathMissing: true,
+	}
+	cfg, err := env.Start()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "starting envtest:", err)
+		return 1
+	}
+	defer func() { _ = env.Stop() }()
+
+	scheme := runtime.NewScheme()
+	_ = clientgoscheme.AddToScheme(scheme)
+	_ = cvv1.AddToScheme(scheme)
+
+	k8sClient, err = client.New(cfg, client.Options{Scheme: scheme})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+
+	mgr, err := ctrl.NewManager(cfg, ctrl.Options{Scheme: scheme, Metrics: metricsserver.Options{BindAddress: "0"}})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	if err := (&ClusterViewReconciler{Client: mgr.GetClient()}).SetupWithManager(mgr); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		if err := mgr.Start(ctx); err != nil {
+			fmt.Fprintln(os.Stderr, "manager:", err)
+		}
+	}()
+	return m.Run()
+}
+
+func isShort() bool {
+	for _, a := range os.Args {
+		if strings.HasPrefix(a, "-test.short") && !strings.HasSuffix(a, "=false") {
+			return true
+		}
+	}
+	return false
+}
+
+func requireEnvtest(t *testing.T) {
+	t.Helper()
+	if k8sClient == nil {
+		t.Skip("envtest not available (set KUBEBUILDER_ASSETS or run `make test`)")
+	}
+}
+
+// eventually polls cond until it returns nil or the timeout expires.
+func eventually(t *testing.T, cond func() error) {
+	t.Helper()
+	const timeout = 10 * time.Second
+	deadline := time.Now().Add(timeout)
+	var err error
+	for time.Now().Before(deadline) {
+		if err = cond(); err == nil {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatalf("condition not met within %v: %v", timeout, err)
+}
+
+func createNode(ctx context.Context, t *testing.T, name string, ready bool, labels map[string]string) {
+	t.Helper()
+	n := clustertest.Node(name, ready, labels)
+	status := n.Status
+	if err := k8sClient.Create(ctx, n); err != nil {
+		t.Fatal(err)
+	}
+	n.Status = status
+	if err := k8sClient.Status().Update(ctx, n); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = k8sClient.Delete(context.Background(), n) })
+}
+
+func setNodeReady(ctx context.Context, t *testing.T, name string, ready bool) {
+	t.Helper()
+	var n corev1.Node
+	if err := k8sClient.Get(ctx, client.ObjectKey{Name: name}, &n); err != nil {
+		t.Fatal(err)
+	}
+	n.Status.Conditions = clustertest.Node(name, ready, nil).Status.Conditions
+	if err := k8sClient.Status().Update(ctx, &n); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func createNamespace(ctx context.Context, t *testing.T, name string) {
+	t.Helper()
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name}}
+	if err := k8sClient.Create(ctx, ns); err != nil {
+		t.Fatal(err)
+	}
+	// No controller-manager runs in envtest, so create the SA the admission plugin expects.
+	if err := k8sClient.Create(ctx, &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Namespace: name, Name: "default"}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func createPod(ctx context.Context, t *testing.T, ns, name, node string, phase corev1.PodPhase) *corev1.Pod {
+	t.Helper()
+	p := clustertest.Pod(ns, name, node, phase, 0)
+	status := p.Status
+	if err := k8sClient.Create(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	p.Status = status
+	if err := k8sClient.Status().Update(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func createView(ctx context.Context, t *testing.T, name string, spec cvv1.ClusterViewSpec) {
+	t.Helper()
+	cv := &cvv1.ClusterView{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: spec}
+	if err := k8sClient.Create(ctx, cv); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = k8sClient.Delete(context.Background(), cv) })
+}
+
+func viewStatus(ctx context.Context, name string) (cvv1.ClusterViewStatus, error) {
+	var cv cvv1.ClusterView
+	err := k8sClient.Get(ctx, client.ObjectKey{Name: name}, &cv)
+	return cv.Status, err
+}
+
+// TestEnvtestControllerReactsToWatches verifies the controller updates status from Node/Pod
+// watch events alone: refreshInterval is 1h, so nothing here can be explained by the resync.
+func TestEnvtestControllerReactsToWatches(t *testing.T) {
+	requireEnvtest(t)
+	ctx := context.Background()
+	hour := &metav1.Duration{Duration: time.Hour}
+
+	createNamespace(ctx, t, "team-a")
+	createNamespace(ctx, t, "team-b")
+	createNode(ctx, t, "node-1", true, map[string]string{"pool": "web"})
+	createNode(ctx, t, "node-2", false, map[string]string{"pool": "batch"})
+	createPod(ctx, t, "team-a", "a1", "node-1", corev1.PodRunning)
+	pa2 := createPod(ctx, t, "team-a", "a2", "node-2", corev1.PodPending)
+	createPod(ctx, t, "team-b", "b1", "node-1", corev1.PodRunning)
+
+	createView(ctx, t, "everything", cvv1.ClusterViewSpec{RefreshInterval: hour})
+	createView(ctx, t, "team-a", cvv1.ClusterViewSpec{Namespaces: []string{"team-a"}, RefreshInterval: hour})
+	createView(ctx, t, "web-pool", cvv1.ClusterViewSpec{
+		NodeSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"pool": "web"}}, RefreshInterval: hour,
+	})
+
+	t.Run("initial aggregation", func(t *testing.T) {
+		eventually(t, func() error {
+			st, err := viewStatus(ctx, "everything")
+			if err != nil {
+				return err
+			}
+			if st.NodeCount != 2 || st.ReadyNodes != 1 || st.NotReadyNodes != 1 || st.PodCount != 3 ||
+				st.PodPhases.Running != 2 || st.PodPhases.Pending != 1 || len(st.Nodes) != 2 {
+				return fmt.Errorf("status = %+v", st)
+			}
+			if !meta.IsStatusConditionTrue(st.Conditions, cvv1.ConditionReady) || st.LastSyncTime == nil {
+				return fmt.Errorf("conditions = %+v", st.Conditions)
+			}
+			return nil
+		})
+		eventually(t, func() error {
+			st, err := viewStatus(ctx, "team-a")
+			if err != nil || st.PodCount != 2 {
+				return fmt.Errorf("team-a: %+v %w", st, err)
+			}
+			st, err = viewStatus(ctx, "web-pool")
+			if err != nil || st.NodeCount != 1 || st.PodCount != 2 {
+				return fmt.Errorf("web-pool: %+v %w", st, err)
+			}
+			return nil
+		})
+	})
+
+	t.Run("pod phase change", func(t *testing.T) {
+		pa2.Status.Phase = corev1.PodFailed
+		if err := k8sClient.Status().Update(ctx, pa2); err != nil {
+			t.Fatal(err)
+		}
+		eventually(t, func() error {
+			st, err := viewStatus(ctx, "team-a")
+			if err != nil || st.PodPhases.Failed != 1 || st.PodPhases.Pending != 0 {
+				return fmt.Errorf("team-a phases: %+v %w", st.PodPhases, err)
+			}
+			return nil
+		})
+	})
+
+	t.Run("node becomes ready", func(t *testing.T) {
+		setNodeReady(ctx, t, "node-2", true)
+		eventually(t, func() error {
+			st, err := viewStatus(ctx, "everything")
+			if err != nil || st.ReadyNodes != 2 || st.NotReadyNodes != 0 {
+				return fmt.Errorf("ready=%d notReady=%d err=%w", st.ReadyNodes, st.NotReadyNodes, err)
+			}
+			return nil
+		})
+	})
+
+	t.Run("pod deletion", func(t *testing.T) {
+		if err := k8sClient.Delete(ctx, pa2, client.GracePeriodSeconds(0)); err != nil {
+			t.Fatal(err)
+		}
+		eventually(t, func() error {
+			st, err := viewStatus(ctx, "team-a")
+			if err != nil || st.PodCount != 1 {
+				return fmt.Errorf("team-a pods = %d err=%w", st.PodCount, err)
+			}
+			return nil
+		})
+	})
+}
+
+func TestEnvtestInvalidSpec(t *testing.T) {
+	requireEnvtest(t)
+	ctx := context.Background()
+	createView(ctx, t, "bad-selector", cvv1.ClusterViewSpec{NodeSelector: &metav1.LabelSelector{
+		MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "k", Operator: "In"}}, // In requires values
+	}})
+	eventually(t, func() error {
+		st, err := viewStatus(ctx, "bad-selector")
+		if err != nil {
+			return err
+		}
+		c := meta.FindStatusCondition(st.Conditions, cvv1.ConditionReady)
+		if c == nil || c.Status != metav1.ConditionFalse || c.Reason != ReasonInvalidSpec {
+			return fmt.Errorf("condition = %+v", c)
+		}
+		return nil
+	})
+}
+
+func TestEnvtestCRDValidation(t *testing.T) {
+	requireEnvtest(t)
+	ctx := context.Background()
+	for _, d := range []string{"1s", "banana"} {
+		u := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": cvv1.GroupVersion.String(), "kind": "ClusterView",
+			"metadata": map[string]any{"name": "invalid-interval"},
+			"spec":     map[string]any{"refreshInterval": d},
+		}}
+		if err := k8sClient.Create(ctx, u); err == nil {
+			_ = k8sClient.Delete(ctx, u)
+			t.Errorf("refreshInterval %q was accepted", d)
+		}
+	}
+
+	// Defaulting: refreshInterval is set to 30s by the API server.
+	createView(ctx, t, "defaulted", cvv1.ClusterViewSpec{})
+	var cv cvv1.ClusterView
+	if err := k8sClient.Get(ctx, client.ObjectKey{Name: "defaulted"}, &cv); err != nil {
+		t.Fatal(err)
+	}
+	if cv.Spec.RefreshInterval == nil || cv.Spec.RefreshInterval.Duration != 30*time.Second {
+		t.Errorf("refreshInterval = %v, want default 30s", cv.Spec.RefreshInterval)
+	}
+}
