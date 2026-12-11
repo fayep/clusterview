@@ -13,7 +13,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 
-	cvv1 "github.com/example/clusterview/api/v1alpha1"
+	cvv1 "github.com/fayep/clusterview/api/v1alpha1"
 )
 
 // Filter selects which nodes and pods are aggregated. The zero value selects everything.

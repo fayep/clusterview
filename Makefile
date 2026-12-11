@@ -11,7 +11,7 @@ COMMIT ?= $(shell git rev-parse HEAD 2>/dev/null || echo unknown)
 BUILD_DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 # Outputs of `make generate`; verify-generated and the pre-commit hook check only these.
 GENERATED := api/v1alpha1/zz_generated.deepcopy.go deploy/crd deploy/rbac/role.yaml
-VERSION_PKG := github.com/example/clusterview/internal/version
+VERSION_PKG := github.com/fayep/clusterview/internal/version
 LDFLAGS := -X $(VERSION_PKG).Version=$(VERSION) -X $(VERSION_PKG).Commit=$(COMMIT) -X $(VERSION_PKG).BuildDate=$(BUILD_DATE)
 KIND_CLUSTER ?= clusterview
 NAMESPACE ?= clusterview-system

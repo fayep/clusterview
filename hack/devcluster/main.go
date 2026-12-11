@@ -25,7 +25,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
-	cvv1 "github.com/example/clusterview/api/v1alpha1"
+	cvv1 "github.com/fayep/clusterview/api/v1alpha1"
 )
 
 func main() {

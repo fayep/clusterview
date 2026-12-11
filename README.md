@@ -84,8 +84,8 @@ kubectl apply -f deploy/samples/
 attaches an `install.yaml` that's pinned to the signed image digest, plus the samples:
 
 ```sh
-kubectl apply --server-side -f https://github.com/<org>/clusterview/releases/download/v0.1.0/install.yaml
-kubectl apply -f https://github.com/<org>/clusterview/releases/download/v0.1.0/clusterview-samples.yaml
+kubectl apply --server-side -f https://github.com/fayep/clusterview/releases/download/v0.1.0/install.yaml
+kubectl apply -f https://github.com/fayep/clusterview/releases/download/v0.1.0/clusterview-samples.yaml
 ```
 
 To remove everything: `make undeploy`.

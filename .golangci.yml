@@ -25,4 +25,4 @@ formatters:
   enable: [gofmt, goimports]
   settings:
     goimports:
-      local-prefixes: [github.com/example/clusterview]
+      local-prefixes: [github.com/fayep/clusterview]

@@ -26,12 +26,12 @@ RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache
     CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
     go build -trimpath -o /out/clusterview \
       -ldflags="-s -w \
-        -X github.com/example/clusterview/internal/version.Version=${VERSION} \
-        -X github.com/example/clusterview/internal/version.Commit=${COMMIT} \
-        -X github.com/example/clusterview/internal/version.BuildDate=${BUILD_DATE}" \
+        -X github.com/fayep/clusterview/internal/version.Version=${VERSION} \
+        -X github.com/fayep/clusterview/internal/version.Commit=${COMMIT} \
+        -X github.com/fayep/clusterview/internal/version.BuildDate=${BUILD_DATE}" \
       ./cmd
 RUN --mount=type=cache,target=/go/pkg/mod \
-    go-licenses save ./cmd --save_path=/out/licenses/third_party --ignore github.com/example/clusterview 2>/dev/null \
+    go-licenses save ./cmd --save_path=/out/licenses/third_party --ignore github.com/fayep/clusterview 2>/dev/null \
     && cp LICENSE /out/licenses/LICENSE
 
 # distroless/static: no shell or package manager, runs as UID 65532.

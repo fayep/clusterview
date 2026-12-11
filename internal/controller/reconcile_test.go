@@ -15,8 +15,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	cvv1 "github.com/example/clusterview/api/v1alpha1"
-	"github.com/example/clusterview/internal/cluster/clustertest"
+	cvv1 "github.com/fayep/clusterview/api/v1alpha1"
+	"github.com/fayep/clusterview/internal/cluster/clustertest"
 )
 
 func testScheme(t *testing.T) *runtime.Scheme {

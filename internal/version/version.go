@@ -1,6 +1,6 @@
 // Package version holds build metadata. The variables are set at link time:
 //
-//	go build -ldflags "-X github.com/example/clusterview/internal/version.Version=0.1.0 ..."
+//	go build -ldflags "-X github.com/fayep/clusterview/internal/version.Version=0.1.0 ..."
 //
 // Release builds get the semver from the git tag (see .github/workflows/release.yml); local
 // builds get `git describe` output via the Makefile; plain `go build` reports "dev".

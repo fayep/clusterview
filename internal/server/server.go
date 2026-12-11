@@ -23,9 +23,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	cvv1 "github.com/example/clusterview/api/v1alpha1"
-	"github.com/example/clusterview/internal/cluster"
-	"github.com/example/clusterview/internal/version"
+	cvv1 "github.com/fayep/clusterview/api/v1alpha1"
+	"github.com/fayep/clusterview/internal/cluster"
+	"github.com/fayep/clusterview/internal/version"
 )
 
 // RBAC needed by the API on top of the controller's (nodes/pods list+watch come from there).

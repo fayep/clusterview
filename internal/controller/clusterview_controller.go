@@ -22,8 +22,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	cvv1 "github.com/example/clusterview/api/v1alpha1"
-	"github.com/example/clusterview/internal/cluster"
+	cvv1 "github.com/fayep/clusterview/api/v1alpha1"
+	"github.com/fayep/clusterview/internal/cluster"
 )
 
 // Condition reasons.

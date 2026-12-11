@@ -10,7 +10,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 
-	cvv1 "github.com/example/clusterview/api/v1alpha1"
+	cvv1 "github.com/fayep/clusterview/api/v1alpha1"
 )
 
 func node(name string, ready corev1.ConditionStatus, lbls map[string]string) corev1.Node {

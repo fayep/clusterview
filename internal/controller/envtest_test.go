@@ -21,8 +21,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
-	cvv1 "github.com/example/clusterview/api/v1alpha1"
-	"github.com/example/clusterview/internal/cluster/clustertest"
+	cvv1 "github.com/fayep/clusterview/api/v1alpha1"
+	"github.com/fayep/clusterview/internal/cluster/clustertest"
 )
 
 // k8sClient talks directly to the envtest API server (not through the manager's cache).

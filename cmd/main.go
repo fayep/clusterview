@@ -24,12 +24,12 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
-	cvv1 "github.com/example/clusterview/api/v1alpha1"
-	"github.com/example/clusterview/internal/cluster"
-	"github.com/example/clusterview/internal/controller"
-	"github.com/example/clusterview/internal/server"
-	"github.com/example/clusterview/internal/version"
-	"github.com/example/clusterview/web"
+	cvv1 "github.com/fayep/clusterview/api/v1alpha1"
+	"github.com/fayep/clusterview/internal/cluster"
+	"github.com/fayep/clusterview/internal/controller"
+	"github.com/fayep/clusterview/internal/server"
+	"github.com/fayep/clusterview/internal/version"
+	"github.com/fayep/clusterview/web"
 )
 
 func main() {

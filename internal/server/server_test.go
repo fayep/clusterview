@@ -20,10 +20,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	cvv1 "github.com/example/clusterview/api/v1alpha1"
-	"github.com/example/clusterview/internal/cluster"
-	"github.com/example/clusterview/internal/cluster/clustertest"
-	"github.com/example/clusterview/internal/version"
+	cvv1 "github.com/fayep/clusterview/api/v1alpha1"
+	"github.com/fayep/clusterview/internal/cluster"
+	"github.com/fayep/clusterview/internal/cluster/clustertest"
+	"github.com/fayep/clusterview/internal/version"
 )
 
 func newTestServer(t testing.TB, objs ...client.Object) http.Handler {

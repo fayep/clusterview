@@ -1,4 +1,4 @@
-module github.com/example/clusterview
+module github.com/fayep/clusterview
 
 go 1.26.0
 
