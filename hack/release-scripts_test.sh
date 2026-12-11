@@ -88,7 +88,9 @@ git checkout -q main
 git merge -q --no-ff feature/notes -m "Merge pull request #7 from someone/feature/notes"
 git tag v1.12.0
 notes=$(GITHUB_REPOSITORY=o/r "$HACK/release-notes.sh" v1.12.0 v1.11.0 img@sha256:x)
-has() { grep -qF -- "$2" <<<"$notes" && check "$1" yes yes || check "$1" "missing: $2" yes; }
+has() { # name expected-substring-of-$notes
+  if grep -qF -- "$2" <<<"$notes"; then check "$1" yes yes; else check "$1" "missing: $2" yes; fi
+}
 has "title" "## ClusterView 1.12.0"
 has "minor release headline" "Minor release"
 has "summary counts" "4 commits from 1 merged branch: 1 breaking change, 1 addition, 1 fix, 1 other change"
@@ -96,12 +98,13 @@ has "breaking section" "- Remove v1alpha1 field, BREAKING for clients"
 has "added section" "### Added"$'\n'"- Add node search"
 has "fixed section" "- Fix crash on empty cluster"
 has "changed section" "- Refactor reader"
+# shellcheck disable=SC2016 # literal backticks (Markdown), nothing to expand
 has "merged branches" '- `feature/notes`'
 has "install link" "https://github.com/o/r/releases/download/v1.12.0/install.yaml"
 has "compare link" "https://github.com/o/r/compare/v1.11.0...v1.12.0"
 has "image" "img@sha256:x"
 first=$("$HACK/release-notes.sh" v0.1.0)
-grep -q "First release" <<<"$first" && check "initial release headline" yes yes || check "initial release headline" no yes
+if grep -q "First release" <<<"$first"; then check "initial release headline" yes yes; else check "initial release headline" no yes; fi
 
 echo "integration: pull request merges (--branch)"
 git checkout -q main
@@ -121,6 +124,7 @@ commit -m "Add exporter (#42)"
 git tag v2.1.0
 notes=$(GITHUB_REPOSITORY=o/r BUMP=minor SOURCE_BRANCH=feature/exporter PR_NUMBER=42 "$HACK/release-notes.sh" v2.1.0 v2.0.1)
 has "PR bump headline" "Minor release"
+# shellcheck disable=SC2016 # literal backticks (Markdown), nothing to expand
 has "PR branch listed" '- `feature/exporter`'
 has "PR link" "https://github.com/o/r/pull/42"
 has "squash commit listed" "- Add exporter (#42)"

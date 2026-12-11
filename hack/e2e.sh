@@ -62,9 +62,9 @@ pass "status reacts to pod creation via watch (no resync wait)"
 
 echo "RBAC (least privilege)"
 check() { # verb resource[/subresource] expected
-  local res=${2%%/*} sub=""
-  [[ "$2" == */* ]] && sub="--subresource=${2#*/}"
-  got=$(kubectl auth can-i "$1" "$res" $sub --as="$SA" 2>/dev/null || true)
+  local res=${2%%/*} args=()
+  if [[ "$2" == */* ]]; then args=(--subresource="${2#*/}"); fi
+  got=$(kubectl auth can-i "$1" "$res" ${args[@]+"${args[@]}"} --as="$SA" 2>/dev/null || true)
   [[ "$got" == "$3" ]] || fail "can-i $1 $2 = $got, want $3"
 }
 check list pods yes; check watch nodes yes; check get pods/log yes; check list events yes

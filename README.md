@@ -128,7 +128,7 @@ kubectl -n clusterview-system get svc clusterview-public -w   # wait for EXTERNA
 | `make unit` | Fast unit tests, no extra binaries needed. |
 | `make test` | All tests, including the envtest controller suite (downloads envtest binaries), with coverage. |
 | `make fuzz` | Runs each fuzz target for `FUZZTIME` (default 30s). |
-| `make lint` | golangci-lint (incl. gofmt/goimports), actionlint, esbuild JS syntax check, kubeconform, dependency license check. |
+| `make lint` | golangci-lint (incl. gofmt/goimports), shellcheck (scripts and workflow `run:` blocks, pinned version), actionlint, esbuild JS syntax check, kubeconform, dependency license check. |
 | `make generate` | Regenerates deepcopy code, the CRD and the ClusterRole from Go markers. |
 | `make verify` | Everything CI's verify job runs: generated-file drift, lint, all tests. |
 | `make hooks` | Installs a pre-commit hook (generated-file drift + lint + unit tests). |
