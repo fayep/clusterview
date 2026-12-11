@@ -52,6 +52,24 @@ function meter(used, total, fmt, title) {
     h("div", { class: "txt" }, `${fmt(used)} / ${fmt(total)} (${p}%)`));
 }
 
+// conditionHealth interprets a node condition's status. For Ready, True is healthy; for the
+// kubelet's *Pressure conditions, NetworkUnavailable and conditions added by tools such as
+// node-problem-detector, True reports a problem.
+function conditionHealth(c) {
+  if (c.status === "Unknown" || (c.status !== "True" && c.status !== "False")) {
+    return { cls: "s-warn", text: "Unknown" };
+  }
+  const isTrue = c.status === "True";
+  if (c.type === "Ready") return isTrue ? { cls: "s-ok", text: "Ready" } : { cls: "s-bad", text: "Not ready" };
+  if (c.type.endsWith("Pressure")) {
+    return isTrue ? { cls: "s-bad", text: "Under pressure" } : { cls: "s-ok", text: "No pressure" };
+  }
+  if (c.type === "NetworkUnavailable") {
+    return isTrue ? { cls: "s-bad", text: "Network unavailable" } : { cls: "s-ok", text: "Network available" };
+  }
+  return isTrue ? { cls: "s-bad", text: "Problem" } : { cls: "s-ok", text: "OK" };
+}
+
 function nodeBadge(n) {
   const cls = n.status === "Ready" ? "s-ok" : n.status === "NotReady" ? "s-bad" : "s-warn";
   return h("span", {}, h("span", { class: `badge ${cls}` }, n.status),
@@ -240,13 +258,13 @@ function renderNodeDetail(events) {
       h("div", {},
         h("h3", {}, "Conditions"),
         h("table", { class: "table" },
-          h("thead", {}, h("tr", {}, h("th", {}, "Type"), h("th", {}, "Status"), h("th", {}, "Reason"), h("th", {}, "Since"))),
+          h("thead", {}, h("tr", {}, h("th", {}, "Type"), h("th", {}, "Status"), h("th", {}, "Health"), h("th", {}, "Reason"), h("th", {}, "Since"))),
           h("tbody", {}, d.conditions.map((c) => {
-            // Ready=True is healthy; for pressure conditions True is bad.
-            const healthy = c.type === "Ready" ? c.status === "True" : c.status === "False";
+            const health = conditionHealth(c);
             return h("tr", { title: c.message },
               h("td", {}, c.type),
-              h("td", {}, h("span", { class: `badge ${healthy ? "s-ok" : c.status === "Unknown" ? "s-warn" : "s-bad"}` }, c.status)),
+              h("td", { class: "mono" }, c.status),
+              h("td", {}, h("span", { class: `badge ${health.cls}` }, health.text)),
               h("td", {}, c.reason || ""),
               h("td", {}, fmtAge(c.lastTransitionTime)));
           }))))),
