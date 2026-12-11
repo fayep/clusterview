@@ -1,0 +1,113 @@
+name: Merge to main
+
+# Every push to a branch: build and test the branch *merged into main*; if everything passes,
+# push that exact merge commit to main, then version, tag and release it.
+#
+# Pushes made with the default GITHUB_TOKEN don't trigger other workflows, so tagging and
+# releasing are invoked directly as reusable workflows instead of via the push to main.
+# Optional secret MERGE_TOKEN (fine-grained PAT or GitHub App token with contents + workflows
+# write) is needed only to auto-merge branches that modify .github/workflows/; GITHUB_TOKEN
+# may not push workflow changes.
+on:
+  push:
+    branches-ignore:
+      - main
+      - "dependabot/**"   # Dependabot updates go through pull requests and human review
+
+permissions:
+  contents: read
+
+concurrency:
+  # A newer push to the same branch supersedes an in-flight run for it.
+  group: merge-to-main-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      base-sha: ${{ steps.plan.outputs.base }}
+      skip: ${{ steps.plan.outputs.skip }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - id: plan
+        env:
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$BRANCH" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+            echo "::error::unsupported characters in branch name '$BRANCH'"; exit 1
+          fi
+          base=$(git rev-parse origin/main)
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          if git merge-base --is-ancestor "$GITHUB_SHA" "$base"; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Nothing to merge: $BRANCH is already contained in main." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            # shellcheck source=/dev/null
+            source hack/next-version.sh
+            echo "Testing \`$BRANCH\` merged into main (\`$base\`). If it passes it will be released as a **$(bump_kind "$BRANCH")** bump." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  checks:
+    needs: plan
+    if: needs.plan.outputs.skip == 'false'
+    uses: ./.github/workflows/checks.yml
+    with:
+      head-sha: ${{ github.sha }}
+      base-sha: ${{ needs.plan.outputs.base-sha }}
+      branch: ${{ github.ref_name }}
+
+  merge:
+    needs: [plan, checks]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    # One merge into main at a time across all branches.
+    concurrency:
+      group: push-main
+      cancel-in-progress: false
+    outputs:
+      sha: ${{ steps.src.outputs.sha }}
+    steps:
+      - name: Fetch local actions
+        uses: actions/checkout@v5
+        with:
+          sparse-checkout: .github/actions
+      - id: src
+        uses: ./.github/actions/prepare-merge
+        with:
+          head-sha: ${{ github.sha }}
+          base-sha: ${{ needs.plan.outputs.base-sha }}
+          branch: ${{ github.ref_name }}
+          token: ${{ secrets.MERGE_TOKEN || github.token }}
+
+      - name: Push the tested merge commit to main
+        env:
+          GOT: ${{ steps.src.outputs.sha }}
+          TESTED: ${{ needs.checks.outputs.tested-sha }}
+        run: |
+          set -euo pipefail
+          [[ "$GOT" == "$TESTED" ]] || { echo "::error::refusing to push $GOT: tested commit was $TESTED"; exit 1; }
+          # Plain (non-force) push: rejected if main moved since the merge was tested, so an
+          # untested combination can never land. Re-run or push the branch again to retry.
+          if ! git push origin "$GOT:refs/heads/main"; then
+            echo "::error::main moved while this branch was being tested; re-run this workflow to test against the new main."
+            exit 1
+          fi
+          echo "Merged \`$GITHUB_REF_NAME\` into main as \`$GOT\`." >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    needs: merge
+    uses: ./.github/workflows/tag-release.yml
+    with:
+      sha: ${{ needs.merge.outputs.sha }}
+      verified: true
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write

@@ -13,7 +13,10 @@ live pod logs.
   over SSE, click-through from node to pods, pod events and streaming pod logs.
 - **Deployment:** distroless image, Kustomize manifests, least-privilege RBAC that's
   generated from code and asserted in e2e.
-- **Automation:** lint, unit, envtest and kind e2e tests in CI, plus signed multi-arch releases.
+- **Automation:** every branch push is tested merged with main and, if green, merged and
+  released automatically with a semver tag derived from the branch prefix (`feature/` →
+  minor, `breaking/` → major, else patch). Releases ship signed multi-arch images with
+  summarized notes.
 
 ---
 
@@ -76,8 +79,8 @@ kubectl wait --for=condition=Established crd/clusterviews.clusterview.example.co
 kubectl apply -f deploy/samples/
 ```
 
-**From a release:** each tagged release attaches an `install.yaml` that's pinned to the signed
-image digest, plus the samples:
+**From a release:** each release (see [the pipeline](#branch--main--release-pipeline))
+attaches an `install.yaml` that's pinned to the signed image digest, plus the samples:
 
 ```sh
 kubectl apply --server-side -f https://github.com/<org>/clusterview/releases/download/v0.1.0/install.yaml
@@ -127,6 +130,7 @@ kubectl -n clusterview-system get svc clusterview-public -w   # wait for EXTERNA
 | `make generate` | Regenerates deepcopy code, the CRD and the ClusterRole from Go markers. |
 | `make verify` | Everything CI's verify job runs: generated-file drift, lint, all tests. |
 | `make hooks` | Installs a pre-commit hook (generated-file drift + lint + unit tests). |
+| `make version` | Shows the version a build would get and what the next release would be. |
 | `make help` | Lists all targets. |
 
 **Project layout**
@@ -139,8 +143,11 @@ internal/controller/   ClusterView reconciler (+ fake-client and envtest tests)
 internal/server/       HTTP API, SSE hub, pod logs/events
 web/static/            UI (HTML/CSS/JS, embedded into the binary)
 deploy/                CRD, RBAC, Deployment, Service, samples, optional LoadBalancer
-hack/                  kind config, e2e smoke test, no-cluster dev environment, git hooks
-.github/workflows/     CI and release pipelines
+internal/version/      build metadata set via -ldflags (version, commit, date)
+hack/                  kind config, e2e smoke test, no-cluster dev env, git hooks,
+                       release scripts (next-version, release-notes, prepare-merge) + tests
+.github/workflows/     merge-to-main, checks, ci (PRs), tag-release, release
+.github/actions/       prepare-merge (reproducible merge checkout)
 ```
 
 ## The ClusterView resource
@@ -190,6 +197,7 @@ namespace and node filters.
 | `/api/namespaces/{ns}/pods/{name}/events` | Events for a pod |
 | `/api/namespaces/{ns}/pods/{name}/logs` | `text/plain` logs. Query: `container`, `tailLines` (default 500, max 5000), `previous`, `follow`, `timestamps` |
 | `/api/views` | All ClusterViews with spec and status |
+| `/api/version` | Operator version, commit, build date, Go version and platform |
 | `/api/stream` | Server-Sent Events. Sends `change` when nodes, pods or views change (at most once per second) |
 
 Errors are `{"error": "..."}`, and Kubernetes errors map to matching HTTP codes (e.g. 404 for
@@ -355,18 +363,90 @@ proxy (e.g. oauth2-proxy), restrict `loadBalancerSourceRanges`, or disable logs 
 | Fake client | HTTP handlers (status codes, filtering, events sorting, logs, SSE); reconciler status-write policy (no-op skips, heartbeat, invalid spec) with an injectable clock | `internal/server`, `internal/controller` |
 | envtest | Real API server: watches drive updates (refreshInterval 1h, so the resync can't explain them), node readiness flips, pod deletion, namespace/selector views, CRD CEL validation and defaulting | `internal/controller/envtest_test.go` |
 | e2e (kind) | Image builds and deploys; status matches `kubectl`; reaction to a new pod via watch; RBAC allow/deny matrix; every API endpoint including logs and SSE; UI served | `hack/e2e.sh` |
+| Release scripts | Version bump rules, first release 0.1.0, semver ordering, idempotent re-runs, release-notes grouping, reproducible merge commits, merge-conflict handling (38 checks in throwaway git repos) | `hack/release-scripts_test.sh` |
 
-**CI** (`.github/workflows/ci.yml`, on every PR and push to main):
-1. *verify:* generated code/CRD/RBAC are in sync with the code, lint (Go, JS, workflows,
-   manifests, licenses), then unit + envtest tests with a coverage summary.
-2. *e2e:* builds the image with layer caching, server-side dry-runs the manifests against a
-   real 3-node kind cluster, deploys and runs `hack/e2e.sh`, and dumps diagnostics on failure.
+### Branch → main → release pipeline
 
-**Releases** (`.github/workflows/release.yml`): pushing a `v*` tag re-runs `make verify`, then
-builds `linux/amd64` + `linux/arm64` images (cross-compiled, not emulated) to GHCR with SBOM
-and provenance attestations. It signs them keylessly with cosign, then publishes a GitHub
-release with a digest-pinned `install.yaml`. Pushes to main publish an `edge` image. Dependabot
-keeps Go modules, actions and the base image current.
+```
+ push to any branch
+   └─ merge-to-main.yml
+        plan     : base = current main; skip if the branch is already in main
+        checks   : checks.yml on the merge of branch into main
+                   ├─ verify: generated-file drift, lint, unit + envtest + script tests
+                   └─ e2e:    build image, deploy to kind, hack/e2e.sh
+        merge    : recreate the same merge commit (same SHA), push it to main (no force)
+        release  : tag-release.yml
+                     tag     : next semver from the branch prefix, push annotated tag
+                     release : release.yml (image, signature, notes, GitHub release)
+```
+
+**The merge is tested exactly as it lands.** `hack/prepare-merge.sh` creates the merge commit
+with fixed identity, timestamps and message, so every job reproduces the same SHA. The merge
+job refuses to push anything other than the SHA that passed, and pushes without force. If main
+moved while the branch was being tested, the push is rejected and the run fails rather than
+landing an untested combination. Re-run it, or push again, to test against the new main. A
+branch that doesn't merge cleanly fails with a clear message. Merges into main are serialized.
+
+**Versioning** (`hack/next-version.sh`, [semver](https://semver.org)):
+
+| Merged branch | Bump | Example |
+|---|---|---|
+| `breaking/*` | major | 0.4.2 → 1.0.0 |
+| `feature/*` | minor | 0.4.2 → 0.5.0 |
+| anything else, or a direct commit to main | patch | 0.4.2 → 0.4.3 |
+
+The first release is **0.1.0**. The branch is read from the `Source-Branch:` trailer that the
+merge commit carries; GitHub's "Merge pull request … from owner/feature/x" and
+`Merge branch '…'` subjects also work. Tagging is idempotent: an already-tagged commit is
+skipped. Run `make version` to see what the current checkout would be released as.
+
+**One version, everywhere.** `internal/version` holds `Version`, `Commit` and `BuildDate`,
+set at link time with `-ldflags -X`:
+
+| Build | Version |
+|---|---|
+| Release (`release.yml`) | the tag's semver, e.g. `0.3.0`, with the tagged commit and its commit time (so rebuilds are reproducible) |
+| `make build` / `docker-build` / `dev` / `run` | `git describe`, e.g. `0.3.0`, `0.3.0-4-gabc1234` or `0.3.0-dirty`; `0.0.0-dev.<sha>` before the first tag |
+| plain `go build` | `dev` |
+
+It's exposed as `clusterview --version`, in the startup log, in the API server User-Agent
+(`clusterview/0.3.0`, visible in audit logs), at `GET /api/version`, in the UI header, in the
+`clusterview_build_info{version,commit}` metric, in OCI image labels and in the manifests'
+`app.kubernetes.io/version` label. e2e asserts that the API and the label both match the
+version the image was built with.
+
+**Releases** (`release.yml`; called by tag-release, or by pushing a `vX.Y.Z` tag by hand):
+- Builds `linux/amd64` + `linux/arm64` images, cross-compiled rather than emulated, and pushes
+  them to `ghcr.io/<owner>/<repo>` as `X.Y.Z`, `X.Y` and `latest`, with SBOM and provenance
+  attestations.
+- Signs the image keylessly with cosign.
+- Publishes a GitHub release titled `ClusterView X.Y.Z` with a digest-pinned `install.yaml`,
+  the sample ClusterViews, and summarized release notes from `hack/release-notes.sh`. The notes
+  have a headline for the bump type, a one-line summary ("4 commits from 1 merged branch: 1
+  addition, 2 fixes, …" plus diff stats), Breaking / Added / Fixed / Changed sections, the
+  merged branches, install commands, the image digest and a compare link.
+- Commits that didn't come through merge-to-main (manual tags, direct pushes to main) re-run
+  `make verify` first, so nothing gets published without passing the gate.
+
+**Pull requests** (`ci.yml`) run the same `checks.yml` without merging. That's the path for
+forks and for Dependabot, whose `dependabot/**` branches are excluded from auto-merge so
+updates get human review.
+
+**Repository settings this needs:**
+- *Settings → Actions → General → Workflow permissions:* "Read and write". GitHub Actions also
+  needs permission to create releases and push to GHCR.
+- *Branch protection on `main`:* allow GitHub Actions to push, or the merge job is rejected.
+  Pushes that bypass the pipeline are still verified before release.
+- *Optional `MERGE_TOKEN` secret:* the built-in `GITHUB_TOKEN` can't push commits that change
+  `.github/workflows/`. To auto-merge such branches, add a fine-grained PAT or GitHub App
+  token with *contents* and *workflows* write access. Without it, merge those branches
+  yourself; the push to main still triggers tagging and release.
+- Pushes with `GITHUB_TOKEN` don't trigger other workflows. That's why tagging and releasing
+  are chained as reusable workflows rather than relying on the push to main. With a
+  `MERGE_TOKEN` both paths run, and the idempotent, serialized tag job makes the second a
+  no-op.
+
+Dependabot keeps Go modules, actions and the base image current.
 
 **Licensing:** the project is MIT. `make lint-licenses` (part of `make lint`, so it runs in CI
 and the pre-commit hook) fails the build if any dependency compiled into the binary has a

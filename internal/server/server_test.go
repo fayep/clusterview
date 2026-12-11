@@ -23,6 +23,7 @@ import (
 	cvv1 "github.com/example/clusterview/api/v1alpha1"
 	"github.com/example/clusterview/internal/cluster"
 	"github.com/example/clusterview/internal/cluster/clustertest"
+	"github.com/example/clusterview/internal/version"
 )
 
 func newTestServer(t *testing.T, objs ...client.Object) http.Handler {
@@ -181,6 +182,17 @@ func TestLogs(t *testing.T) {
 	}
 	if rec := get(t, h, "/api/namespaces/default/pods/web/logs?tailLines=0"); rec.Code != http.StatusBadRequest {
 		t.Errorf("tailLines=0: status %d", rec.Code)
+	}
+}
+
+func TestVersion(t *testing.T) {
+	old := version.Version
+	t.Cleanup(func() { version.Version = old })
+	version.Version = "0.1.0"
+
+	info := decode[version.Info](t, get(t, newTestServer(t), "/api/version"))
+	if info.Version != "0.1.0" || info.GoVersion == "" {
+		t.Errorf("version = %+v", info)
 	}
 }
 

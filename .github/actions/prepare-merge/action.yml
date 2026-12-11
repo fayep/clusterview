@@ -1,0 +1,53 @@
+name: Prepare merged tree
+description: >
+  Checks out HEAD_SHA, and if BASE_SHA is given, creates the merge commit of HEAD_SHA into
+  BASE_SHA. The merge is deterministic (fixed identity, timestamps and message), so every job
+  that runs this with the same inputs gets the same commit SHA: the commit that is tested is
+  byte-for-byte the commit that gets pushed to main.
+inputs:
+  head-sha:
+    description: Commit to test (the branch head).
+    required: true
+  base-sha:
+    description: Commit to merge into (main). Empty means test head-sha as-is.
+    required: false
+    default: ""
+  branch:
+    description: Source branch name, recorded as a Source-Branch trailer (drives the version bump).
+    required: false
+    default: ""
+  token:
+    description: Token persisted for later git pushes.
+    required: false
+    default: ${{ github.token }}
+outputs:
+  sha:
+    description: The commit that was checked out (the merge commit, or head-sha).
+    value: ${{ steps.merge.outputs.sha }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@v5
+      with:
+        ref: ${{ inputs.head-sha }}
+        fetch-depth: 0   # full history and tags: needed for merging and `git describe`
+        token: ${{ inputs.token }}
+
+    - id: merge
+      shell: bash
+      env:
+        BASE: ${{ inputs.base-sha }}
+        HEAD_SHA: ${{ inputs.head-sha }}
+        BRANCH: ${{ inputs.branch }}
+      run: |
+        set -euo pipefail
+        if [[ -z "$BASE" ]]; then
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        if ! sha=$(hack/prepare-merge.sh "$BASE" "$HEAD_SHA" "$BRANCH"); then
+          echo "::error::'$BRANCH' does not merge cleanly into main. Rebase or merge main into it and push again."
+          exit 1
+        fi
+        echo "sha=$sha" >> "$GITHUB_OUTPUT"
+        echo "Merged $BRANCH ($HEAD_SHA) into main ($BASE) as $sha"

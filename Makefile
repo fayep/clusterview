@@ -1,5 +1,18 @@
 IMG ?= clusterview:dev
-VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+
+# Build metadata, compiled into the binary (internal/version). Release builds pass VERSION
+# explicitly (the semver from the tag); local builds derive it from `git describe`, e.g.
+# "0.1.0", "0.1.0-3-gabc1234" (3 commits after v0.1.0) or "0.1.0-dirty".
+VERSION ?= $(shell git describe --tags --match 'v[0-9]*' --dirty 2>/dev/null | sed 's/^v//' || true)
+ifeq ($(VERSION),)
+VERSION := 0.0.0-dev.$(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
+endif
+COMMIT ?= $(shell git rev-parse HEAD 2>/dev/null || echo unknown)
+BUILD_DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
+# Outputs of `make generate`; verify-generated and the pre-commit hook check only these.
+GENERATED := api/v1alpha1/zz_generated.deepcopy.go deploy/crd deploy/rbac/role.yaml
+VERSION_PKG := github.com/example/clusterview/internal/version
+LDFLAGS := -X $(VERSION_PKG).Version=$(VERSION) -X $(VERSION_PKG).Commit=$(COMMIT) -X $(VERSION_PKG).BuildDate=$(BUILD_DATE)
 KIND_CLUSTER ?= clusterview
 NAMESPACE ?= clusterview-system
 
@@ -56,17 +69,34 @@ lint-manifests: ## Render the kustomization and schema-validate all manifests
 		-ignore-missing-schemas dist/lint-render.yaml deploy/samples deploy/optional
 
 .PHONY: unit
-unit: ## Fast unit tests (no envtest binaries needed)
+unit: test-scripts ## Fast unit tests (no envtest binaries needed)
 	go test ./... -race -count=1 -short
 
+.PHONY: test-scripts
+test-scripts: ## Test the release versioning and release-notes scripts
+	@bash hack/release-scripts_test.sh
+
+.PHONY: print-generated
+print-generated:
+	@echo $(GENERATED)
+
+.PHONY: print-version
+print-version: ## Print the build version only (used by CI)
+	@echo $(VERSION)
+
+.PHONY: version
+version: ## Print the version a build from this tree would get, and the next release version
+	@echo "build version: $(VERSION)"
+	@hack/next-version.sh HEAD | sed 's/^/next release: /'
+
 .PHONY: test
-test: $(SETUP_ENVTEST) ## All tests incl. envtest controller tests, with coverage
+test: $(SETUP_ENVTEST) test-scripts ## All tests incl. envtest controller tests and release scripts, with coverage
 	KUBEBUILDER_ASSETS="$$($(SETUP_ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" REQUIRE_ENVTEST=1 \
 		go test ./... -race -count=1 -coverprofile=cover.out
 
 .PHONY: verify-generated
 verify-generated: generate ## Fail if generated code/manifests are out of date
-	@git diff --exit-code -- api deploy || { echo "Generated files are stale: run 'make generate' and commit."; exit 1; }
+	@git diff --exit-code -- $(GENERATED) || { echo "Generated files are stale: run 'make generate' and commit."; exit 1; }
 
 .PHONY: verify
 verify: verify-generated lint test ## Everything CI checks (except e2e)
@@ -78,7 +108,7 @@ hooks: ## Install the git pre-commit hook (generate drift + lint + unit tests)
 
 .PHONY: dev
 dev: $(SETUP_ENVTEST) ## No-cluster dev loop: fake API server with seeded, changing data + operator; UI at http://localhost:8080
-	@go build -o bin/devcluster ./hack/devcluster && go build -o bin/clusterview ./cmd
+	@go build -o bin/devcluster ./hack/devcluster && go build -ldflags "$(LDFLAGS)" -o bin/clusterview ./cmd
 	@rm -f bin/devcluster.kubeconfig
 	@export KUBEBUILDER_ASSETS="$$($(SETUP_ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)"; \
 	bin/devcluster bin/devcluster.kubeconfig & DC=$$!; \
@@ -89,23 +119,25 @@ dev: $(SETUP_ENVTEST) ## No-cluster dev loop: fake API server with seeded, chang
 
 .PHONY: build run
 build: ## Build the operator binary
-	go build -ldflags "-X main.version=$(VERSION)" -o bin/clusterview ./cmd
+	go build -ldflags "$(LDFLAGS)" -o bin/clusterview ./cmd
 run: ## Run the operator locally against the current kubeconfig; UI at http://localhost:8080
 	$(KUBECTL) apply -f deploy/crd
-	go run ./cmd --leader-elect=false
+	go run -ldflags "$(LDFLAGS)" ./cmd --leader-elect=false
 
 ##@ Container & deployment
 
 .PHONY: docker-build docker-push
 docker-build: ## Build the container image ($(IMG))
-	docker build --build-arg VERSION=$(VERSION) -t $(IMG) .
+	docker build --build-arg VERSION=$(VERSION) --build-arg COMMIT=$(COMMIT) --build-arg BUILD_DATE=$(BUILD_DATE) -t $(IMG) .
 docker-push: ## Push the container image ($(IMG))
 	docker push $(IMG)
 
 .PHONY: manifests
-manifests: ## Render a single install manifest for $(IMG) into dist/install.yaml
+manifests: ## Render a single install manifest for $(IMG) / $(VERSION) into dist/install.yaml
 	@mkdir -p dist
-	$(KUBECTL) kustomize deploy | sed 's#image: clusterview:dev#image: $(IMG)#' > dist/install.yaml
+	$(KUBECTL) kustomize deploy \
+		| sed -e 's#image: clusterview:dev#image: $(IMG)#' -e 's#app.kubernetes.io/version: dev#app.kubernetes.io/version: "$(VERSION)"#' \
+		> dist/install.yaml
 	@echo "wrote dist/install.yaml (image $(IMG))"
 
 .PHONY: deploy undeploy
@@ -131,7 +163,7 @@ kind-deploy: kind-up docker-build ## Build image, load it into kind, deploy
 	$(KUBECTL) -n $(NAMESPACE) rollout restart deploy/clusterview
 	$(KUBECTL) -n $(NAMESPACE) rollout status deploy/clusterview --timeout=180s
 e2e: kind-deploy ## Deploy to kind and run the end-to-end smoke test
-	PATH="$(dir $(KUBECTL)):$$PATH" hack/e2e.sh
+	PATH="$(dir $(KUBECTL)):$$PATH" EXPECTED_VERSION="$(VERSION)" hack/e2e.sh
 
 ##@ Tools
 

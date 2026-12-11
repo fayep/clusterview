@@ -11,6 +11,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
@@ -20,17 +21,16 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	cvv1 "github.com/example/clusterview/api/v1alpha1"
 	"github.com/example/clusterview/internal/cluster"
 	"github.com/example/clusterview/internal/controller"
 	"github.com/example/clusterview/internal/server"
+	"github.com/example/clusterview/internal/version"
 	"github.com/example/clusterview/web"
 )
-
-// version is set at build time via -ldflags.
-var version = "dev"
 
 func main() {
 	if err := run(); err != nil {
@@ -45,6 +45,7 @@ func run() error {
 		leaderElect, enableLogs         bool
 		leaderElectionNamespace         string
 		liveInterval                    time.Duration
+		showVersion                     bool
 	)
 	flag.StringVar(&apiAddr, "api-bind-address", ":8080", "Address for the HTTP API and UI.")
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8082", "Address for Prometheus metrics. \"0\" disables.")
@@ -53,9 +54,15 @@ func run() error {
 	flag.StringVar(&leaderElectionNamespace, "leader-election-namespace", "", "Namespace for the leader election Lease (defaults to the pod namespace).")
 	flag.BoolVar(&enableLogs, "enable-pod-logs", true, "Serve pod logs through the API.")
 	flag.DurationVar(&liveInterval, "live-update-interval", time.Second, "Minimum interval between live-update notifications to the UI.")
+	flag.BoolVar(&showVersion, "version", false, "Print version information and exit.")
 	zapOpts := zap.Options{}
 	zapOpts.BindFlags(flag.CommandLine)
 	flag.Parse()
+
+	if showVersion {
+		fmt.Println(version.Get())
+		return nil
+	}
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&zapOpts)))
 	log := ctrl.Log.WithName("setup")
@@ -68,6 +75,16 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("loading kubeconfig: %w", err)
 	}
+	cfg.UserAgent = version.UserAgent()
+
+	// clusterview_build_info{version,commit} 1, the conventional way to expose the running version.
+	buildInfo := prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "clusterview_build_info",
+		Help: "Build information of the running clusterview operator.",
+	}, []string{"version", "commit", "goversion"})
+	vi := version.Get()
+	buildInfo.WithLabelValues(vi.Version, vi.Commit, vi.GoVersion).Set(1)
+	ctrlmetrics.Registry.MustRegister(buildInfo)
 
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
 		Scheme:                  scheme,
@@ -136,6 +153,6 @@ func run() error {
 		return err
 	}
 
-	log.Info("starting manager", "version", version, "api", apiAddr, "leaderElection", leaderElect)
+	log.Info("starting manager", "version", vi.Version, "commit", vi.Commit, "api", apiAddr, "leaderElection", leaderElect)
 	return mgr.Start(ctx)
 }

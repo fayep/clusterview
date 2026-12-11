@@ -432,6 +432,14 @@ setInterval(() => { if ($("#live").className !== "live on") refresh(); }, 15000)
 
 window.addEventListener("hashchange", () => { readHash(); refresh(); });
 
+api("/api/version")
+  .then((v) => {
+    const el = $("#version");
+    el.textContent = /^\d/.test(v.version) ? `v${v.version}` : v.version;
+    el.title = `commit ${v.commit}, built ${v.buildDate}`;
+  })
+  .catch(() => {});
+
 readHash();
 refresh();
 connectLive();

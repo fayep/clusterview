@@ -85,6 +85,15 @@ api_nodes=$(curl -sf "$BASE/api/cluster" | jq '.summary.nodes')
 [[ "$api_nodes" == "$want_nodes" ]] || fail "/api/cluster nodes=$api_nodes, want $want_nodes"
 pass "/api/cluster reports $api_nodes nodes"
 
+ver=$(curl -sf "$BASE/api/version" | jq -r .version)
+[[ -n "$ver" && "$ver" != "null" ]] || fail "/api/version returned no version"
+if [[ -n "${EXPECTED_VERSION:-}" ]]; then
+  [[ "$ver" == "$EXPECTED_VERSION" ]] || fail "/api/version=$ver, want $EXPECTED_VERSION (ldflags not applied?)"
+  label=$(kubectl -n "$NS" get deploy clusterview -o jsonpath='{.metadata.labels.app\.kubernetes\.io/version}')
+  [[ "$label" == "$EXPECTED_VERSION" ]] || fail "deployment version label=$label, want $EXPECTED_VERSION"
+fi
+pass "/api/version reports $ver${EXPECTED_VERSION:+ (matches build and manifests)}"
+
 node=$(kubectl get nodes -o jsonpath='{.items[0].metadata.name}')
 pods_on_node=$(curl -sf "$BASE/api/nodes/$node" | jq '.pods | length')
 want_on_node=$(kubectl get pods -A --field-selector "spec.nodeName=$node" --no-headers | wc -l | tr -d ' ')

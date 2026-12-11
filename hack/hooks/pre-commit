@@ -5,8 +5,10 @@ cd "$(git rev-parse --show-toplevel)"
 
 echo "pre-commit: checking generated files"
 make -s generate >/dev/null
-if ! git diff --quiet -- api deploy; then
-  echo "Generated files changed. Review and stage them (git add api deploy), then commit again." >&2
+generated=$(make -s print-generated)
+# shellcheck disable=SC2086 # word splitting of the file list is intended
+if ! git diff --quiet -- $generated; then
+  echo "Generated files changed. Review and stage them (git add $generated), then commit again." >&2
   exit 1
 fi
 

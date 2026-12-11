@@ -25,6 +25,7 @@ import (
 
 	cvv1 "github.com/example/clusterview/api/v1alpha1"
 	"github.com/example/clusterview/internal/cluster"
+	"github.com/example/clusterview/internal/version"
 )
 
 // RBAC needed by the API on top of the controller's (nodes/pods list+watch come from there).
@@ -126,6 +127,9 @@ func (s *Server) Start(ctx context.Context) error {
 // Handler returns the HTTP handler (exposed for tests).
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/version", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, version.Get())
+	})
 	mux.HandleFunc("GET /api/views", s.handleViews)
 	mux.HandleFunc("GET /api/cluster", s.handleCluster)
 	mux.HandleFunc("GET /api/nodes/{name}", s.handleNode)

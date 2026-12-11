@@ -1,36 +1,73 @@
 name: Release
 
-# Tags (v1.2.3) publish a versioned multi-arch image and a GitHub release with an install
-# manifest pinned to the image digest. Pushes to main publish an `edge` image.
+# Publishes a release for a semver tag: a multi-arch image whose binary reports that version
+# (internal/version, set via -ldflags), signed with cosign, plus a GitHub release with
+# summarized notes (hack/release-notes.sh) and a digest-pinned install manifest.
+# Normally called by tag-release; pushing a vX.Y.Z tag by hand also works.
 on:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+      previous:
+        type: string
+        default: ""
+      verified:
+        type: boolean
+        default: false
   push:
-    tags: ["v*"]
-    branches: [main]
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
 
 permissions:
   contents: read
 
 jobs:
-  image:
+  release:
     runs-on: ubuntu-latest
     permissions:
-      contents: write   # create the GitHub release
-      packages: write   # push to ghcr.io
-      id-token: write   # keyless signing + provenance attestations
+      contents: write     # create the GitHub release
+      packages: write     # push to ghcr.io
+      id-token: write     # keyless signing + provenance attestations
       attestations: write
-    env:
-      IMAGE: ghcr.io/${{ github.repository }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - id: v
+        name: Resolve version
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+          PREVIOUS: ${{ inputs.previous }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::not a release tag: $TAG"; exit 1; }
+          if [[ -z "$PREVIOUS" ]]; then
+            PREVIOUS=$(git describe --tags --abbrev=0 --match 'v[0-9]*' "$TAG^" 2>/dev/null || true)
+          fi
+          {
+            echo "tag=$TAG"
+            echo "version=${TAG#v}"
+            echo "previous=$PREVIOUS"
+            echo "commit=$(git rev-parse "$TAG^{commit}")"
+            # Commit time, not wall-clock: rebuilding the same tag yields the same metadata.
+            echo "date=$(TZ=UTC git log -1 --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd "$TAG^{commit}")"
+            echo "image=ghcr.io/${REPO,,}"   # registry paths must be lowercase
+          } | tee -a "$GITHUB_OUTPUT"
+
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
 
-      # Never release something CI wouldn't accept.
+      # Commits arriving via merge-to-main were already fully tested; anything else (a manual
+      # tag, a direct push to main) must pass the same gate before it is published.
       - name: Verify
+        if: ${{ !inputs.verified }}
         run: make verify
 
-      - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
@@ -41,13 +78,16 @@ jobs:
       - id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ${{ env.IMAGE }}
+          images: ${{ steps.v.outputs.image }}
           tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=edge,branch=main
-            type=sha
+            type=semver,pattern={{version}},value=${{ steps.v.outputs.tag }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ steps.v.outputs.tag }}
+            type=raw,value=latest
+          labels: |
+            org.opencontainers.image.version=${{ steps.v.outputs.version }}
+            org.opencontainers.image.revision=${{ steps.v.outputs.commit }}
 
+      # The Dockerfile cross-compiles from the build platform, so no QEMU is needed.
       - id: build
         uses: docker/build-push-action@v6
         with:
@@ -56,7 +96,10 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          build-args: VERSION=${{ github.ref_name }}
+          build-args: |
+            VERSION=${{ steps.v.outputs.version }}
+            COMMIT=${{ steps.v.outputs.commit }}
+            BUILD_DATE=${{ steps.v.outputs.date }}
           provenance: mode=max
           sbom: true
           cache-from: type=gha
@@ -64,18 +107,28 @@ jobs:
 
       - uses: sigstore/cosign-installer@v3
       - name: Sign image (keyless)
-        run: cosign sign --yes "${IMAGE}@${{ steps.build.outputs.digest }}"
+        env:
+          REF: ${{ steps.v.outputs.image }}@${{ steps.build.outputs.digest }}
+        run: cosign sign --yes "$REF"
 
-      - name: Render install manifest pinned to digest
-        if: startsWith(github.ref, 'refs/tags/')
-        run: make manifests IMG="${IMAGE}@${{ steps.build.outputs.digest }}"
+      - name: Release assets and notes
+        env:
+          IMG: ${{ steps.v.outputs.image }}:${{ steps.v.outputs.version }}@${{ steps.build.outputs.digest }}
+          VERSION: ${{ steps.v.outputs.version }}
+          TAG: ${{ steps.v.outputs.tag }}
+          PREVIOUS: ${{ steps.v.outputs.previous }}
+        run: |
+          set -euo pipefail
+          make manifests IMG="$IMG" VERSION="$VERSION"
+          cp deploy/samples/clusterview.yaml dist/clusterview-samples.yaml
+          hack/release-notes.sh "$TAG" "$PREVIOUS" "$IMG" > dist/release-notes.md
+          cat dist/release-notes.md >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Create GitHub release
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.v.outputs.tag }}
+          VERSION: ${{ steps.v.outputs.version }}
         run: |
-          cp deploy/samples/clusterview.yaml dist/clusterview-samples.yaml
-          gh release create "${GITHUB_REF_NAME}" dist/install.yaml dist/clusterview-samples.yaml \
-            --title "${GITHUB_REF_NAME}" --generate-notes \
-            --notes "Install: \`kubectl apply --server-side -f install.yaml\`, then \`kubectl apply -f clusterview-samples.yaml\`. Image: \`${IMAGE}@${{ steps.build.outputs.digest }}\`"
+          gh release create "$TAG" dist/install.yaml dist/clusterview-samples.yaml \
+            --verify-tag --title "ClusterView $VERSION" --notes-file dist/release-notes.md

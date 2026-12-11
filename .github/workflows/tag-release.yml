@@ -1,0 +1,79 @@
+name: Tag release
+
+# Runs for every new commit on main: computes the next semver from the merged branch's prefix
+# (breaking/ -> major, feature/ -> minor, else patch; first release 0.1.0; see
+# hack/next-version.sh), pushes the tag and publishes the release. Idempotent: a commit that is
+# already tagged is skipped, so it is safe if both the push trigger and merge-to-main invoke it.
+on:
+  push:
+    branches: [main]
+  workflow_call:
+    inputs:
+      sha:
+        type: string
+        required: true
+      verified:
+        description: The commit already passed the full checks (skip re-running them).
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    # Serialize tagging (job-level, so it also applies when called as a reusable workflow):
+    # two runs must never compute the same next version. A duplicate tag push would fail anyway.
+    concurrency:
+      group: tag-release
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.next.outputs.tag }}
+      previous: ${{ steps.next.outputs.previous }}
+      created: ${{ steps.push.outputs.created }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.sha || github.sha }}
+          fetch-depth: 0
+      - id: next
+        env:
+          SHA: ${{ inputs.sha || github.sha }}
+        run: |
+          hack/next-version.sh "$SHA" | tee -a "$GITHUB_OUTPUT"
+      - id: push
+        env:
+          SHA: ${{ inputs.sha || github.sha }}
+          TAG: ${{ steps.next.outputs.tag }}
+          BUMP: ${{ steps.next.outputs.bump }}
+          BRANCH: ${{ steps.next.outputs.branch }}
+        run: |
+          set -euo pipefail
+          if [[ "$BUMP" == none ]]; then
+            echo "created=false" >> "$GITHUB_OUTPUT"
+            echo "$SHA is already released as $TAG." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$TAG" -m "Release $TAG (${BUMP} bump from ${BRANCH:-direct commit})" "$SHA"
+          git push origin "$TAG"
+          echo "created=true" >> "$GITHUB_OUTPUT"
+          echo "Tagged \`$SHA\` as **$TAG** ($BUMP bump, from \`${BRANCH:-direct commit}\`)." >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    needs: tag
+    if: needs.tag.outputs.created == 'true'
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.tag.outputs.tag }}
+      previous: ${{ needs.tag.outputs.previous }}
+      verified: ${{ inputs.verified || false }}
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
