@@ -38,7 +38,7 @@ jobs:
       id-token: write     # keyless signing + provenance attestations
       attestations: write
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag || github.ref }}
           fetch-depth: 0
