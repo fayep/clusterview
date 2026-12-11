@@ -246,8 +246,12 @@ curl -sN "localhost:8080/api/namespaces/default/pods/web-0/logs?follow=true"
 ## Design decisions and tradeoffs
 
 **`refreshInterval` is a heartbeat, not a poll.** Status updates are event-driven: a Node or
-Pod change reconciles the affected views within milliseconds (e2e asserts this against a view
-with a 1-minute interval). `refreshInterval` is `RequeueAfter`, a periodic resync that also
+Pod change enqueues the affected views right away, without waiting for the interval. How long
+status takes to converge depends on the workload (API-server latency, watch delivery,
+workqueue depth, other churn). The e2e test checks that a new pod shows up within 15s on a view
+with a 1-minute interval. That limit leaves room for normal variance in CI while staying well
+below the resync, so a pass proves the watch path. It isn't a latency guarantee.
+`refreshInterval` is `RequeueAfter`, a periodic resync that also
 refreshes `lastSyncTime`. Status is only written when its content changes or the interval has
 elapsed, so API-server writes scale with real changes, not with pod churn.
 *Tradeoff:* `lastSyncTime` means "last write", not "last time we looked". I chose that to avoid
