@@ -1,1 +1,64 @@
-<!doctype html><title>ClusterView</title><p>UI coming soon</p>
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ClusterView</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect x='1' y='1' width='6' height='6' rx='1' fill='%232563eb'/%3E%3Crect x='9' y='1' width='6' height='6' rx='1' fill='%2316a34a'/%3E%3Crect x='1' y='9' width='6' height='6' rx='1' fill='%2316a34a'/%3E%3Crect x='9' y='9' width='6' height='6' rx='1' fill='%23dc2626'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <h1>ClusterView</h1>
+    <label class="view-select">
+      <span>View</span>
+      <select id="view" aria-label="ClusterView filter">
+        <option value="">Entire cluster</option>
+      </select>
+    </label>
+    <span id="view-desc" class="muted"></span>
+    <span class="spacer"></span>
+    <span id="live" class="live" title="Live updates">
+      <span class="dot"></span><span id="live-text">connecting…</span>
+    </span>
+  </header>
+
+  <main>
+    <div id="error" class="banner error" hidden></div>
+
+    <section id="summary" class="tiles" aria-label="Cluster summary"></section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>Nodes</h2>
+        <span class="muted">Select a node to see its pods.</span>
+      </div>
+      <div class="table-wrap">
+        <table id="nodes" class="table clickable">
+          <thead>
+            <tr>
+              <th>Status</th><th>Name</th><th>Roles</th>
+              <th title="Sum of pod requests vs. allocatable">CPU requested</th>
+              <th title="Sum of pod requests vs. allocatable">Memory requested</th>
+              <th>Pods</th><th>Kubelet</th><th>Age</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="node-detail" class="card" hidden></section>
+  </main>
+
+  <dialog id="pod-dialog" aria-labelledby="pod-title">
+    <div class="dialog-head">
+      <h2 id="pod-title"></h2>
+      <button type="button" class="icon-btn" id="pod-close" aria-label="Close">✕</button>
+    </div>
+    <div id="pod-body"></div>
+  </dialog>
+
+  <script src="app.js"></script>
+</body>
+</html>

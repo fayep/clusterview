@@ -13,6 +13,7 @@ ENVTEST_K8S_VERSION ?= 1.37.x
 ACTIONLINT_VERSION ?= v1.7.7
 KUSTOMIZE_VERSION ?= v5.7.1
 KUBECONFORM_VERSION ?= v0.7.0
+ESBUILD_VERSION ?= v0.28.2
 
 .DEFAULT_GOAL := help
 .PHONY: help
@@ -28,9 +29,10 @@ generate: $(CONTROLLER_GEN) ## Generate deepcopy code, CRD and ClusterRole from 
 	$(CONTROLLER_GEN) rbac:roleName=clusterview-manager paths=./internal/... output:rbac:artifacts:config=deploy/rbac
 
 .PHONY: lint
-lint: $(GOLANGCI_LINT) lint-manifests ## Lint Go (incl. gofmt/goimports), workflows and manifests
+lint: $(GOLANGCI_LINT) lint-manifests ## Lint Go (incl. gofmt/goimports), JS, workflows and manifests
 	$(GOLANGCI_LINT) run ./...
 	go run github.com/rhysd/actionlint/cmd/actionlint@$(ACTIONLINT_VERSION)
+	go run github.com/evanw/esbuild/cmd/esbuild@$(ESBUILD_VERSION) web/static/app.js --log-level=warning --log-override:empty-glob=silent > /dev/null
 
 .PHONY: lint-manifests
 lint-manifests: ## Render the kustomization and schema-validate all manifests
@@ -59,6 +61,17 @@ verify: verify-generated lint test ## Everything CI checks (except e2e)
 hooks: ## Install the git pre-commit hook (generate drift + lint + unit tests)
 	git config core.hooksPath hack/hooks
 	@echo "pre-commit hook installed"
+
+.PHONY: dev
+dev: $(SETUP_ENVTEST) ## No-cluster dev loop: fake API server with seeded, changing data + operator; UI at http://localhost:8080
+	@go build -o bin/devcluster ./hack/devcluster && go build -o bin/clusterview ./cmd
+	@rm -f bin/devcluster.kubeconfig
+	@export KUBEBUILDER_ASSETS="$$($(SETUP_ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)"; \
+	bin/devcluster bin/devcluster.kubeconfig & DC=$$!; \
+	trap 'kill $$DC 2>/dev/null; wait $$DC 2>/dev/null' EXIT INT TERM; \
+	until [ -s bin/devcluster.kubeconfig ]; do sleep 0.5; done; \
+	echo "UI: http://localhost:8080"; \
+	KUBECONFIG=bin/devcluster.kubeconfig bin/clusterview --leader-elect=false --metrics-bind-address=0
 
 .PHONY: build run
 build: ## Build the operator binary

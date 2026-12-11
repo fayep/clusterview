@@ -1,0 +1,431 @@
+// ClusterView UI: plain JS, no build step. State lives in the URL hash so views are linkable:
+//   #view=<ClusterView>&node=<node>
+"use strict";
+
+const PHASES = ["Running", "Pending", "Succeeded", "Failed", "Unknown"];
+const state = { view: "", node: "", pod: null, snapshot: null, views: [], detail: null, podFilter: "" };
+
+// ---------- tiny DOM helpers (textContent only, so API data is never parsed as HTML) ----------
+
+function h(tag, attrs, ...children) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v == null || v === false) continue;
+    if (k === "class") el.className = v;
+    else if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+    else if (k === "style") el.style.cssText = v;
+    else el.setAttribute(k, v === true ? "" : v);
+  }
+  for (const c of children.flat()) {
+    if (c == null || c === false) continue;
+    el.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  }
+  return el;
+}
+const $ = (sel) => document.querySelector(sel);
+
+// ---------- formatting ----------
+
+function fmtCPU(milli) {
+  return milli >= 1000 ? `${(milli / 1000).toFixed(milli % 1000 ? 1 : 0)} cores` : `${milli}m`;
+}
+function fmtBytes(b) {
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  let i = 0;
+  while (b >= 1024 && i < units.length - 1) { b /= 1024; i++; }
+  return `${b.toFixed(b >= 10 || i === 0 ? 0 : 1)} ${units[i]}`;
+}
+function fmtAge(ts) {
+  if (!ts || ts.startsWith("0001")) return "–";
+  const s = Math.max(0, (Date.now() - new Date(ts).getTime()) / 1000);
+  if (s < 60) return `${Math.floor(s)}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h`;
+  return `${Math.floor(s / 86400)}d`;
+}
+function pct(a, b) { return b > 0 ? Math.round((a / b) * 100) : 0; }
+
+function meter(used, total, fmt, title) {
+  const p = pct(used, total);
+  return h("div", { class: "meter", title },
+    h("div", { class: "bar" }, h("div", { class: `fill${p >= 100 ? " full" : p >= 80 ? " hi" : ""}`, style: `width:${Math.min(p, 100)}%` })),
+    h("div", { class: "txt" }, `${fmt(used)} / ${fmt(total)} (${p}%)`));
+}
+
+function nodeBadge(n) {
+  const cls = n.status === "Ready" ? "s-ok" : n.status === "NotReady" ? "s-bad" : "s-warn";
+  return h("span", {}, h("span", { class: `badge ${cls}` }, n.status),
+    n.unschedulable ? h("span", { class: "badge s-warn", style: "margin-left:4px" }, "Cordoned") : null);
+}
+function phaseBadge(p) {
+  const cls = { Running: "s-ok", Pending: "s-warn", Succeeded: "s-info", Failed: "s-bad" }[p.phase] || "s-warn";
+  return h("span", { class: `badge ${cls}` }, p.deleting ? "Terminating" : p.phase);
+}
+function reasonClass(p) {
+  return p.phase === "Failed" || /BackOff|Err|OOM/.test(p.reason || "") ? "s-bad" : "s-warn";
+}
+function phaseBar(phases, total) {
+  return [
+    h("div", { class: "phasebar" }, PHASES.filter((p) => phases[p]).map((p) =>
+      h("span", { class: `ph-${p}`, style: `width:${(phases[p] / total) * 100}%`, title: `${p}: ${phases[p]}` }))),
+    h("div", { class: "legend" }, PHASES.map((p) => h("span", {}, h("i", { class: `ph-${p}` }), `${p} ${phases[p] || 0}`))),
+  ];
+}
+
+// ---------- API ----------
+
+async function api(path) {
+  const res = await fetch(path, { headers: { Accept: "application/json" } });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.error || `${res.status} ${res.statusText}`);
+  return body;
+}
+const viewQS = () => (state.view ? `?view=${encodeURIComponent(state.view)}` : "");
+
+function showError(err) {
+  const el = $("#error");
+  if (!err) { el.hidden = true; return; }
+  el.hidden = false;
+  el.textContent = `Error: ${err.message || err}`;
+}
+
+// ---------- URL state ----------
+
+function readHash() {
+  const p = new URLSearchParams(location.hash.slice(1));
+  state.view = p.get("view") || "";
+  state.node = p.get("node") || "";
+}
+function writeHash() {
+  const p = new URLSearchParams();
+  if (state.view) p.set("view", state.view);
+  if (state.node) p.set("node", state.node);
+  const next = p.toString();
+  if (location.hash.slice(1) !== next) history.replaceState(null, "", next ? `#${next}` : location.pathname);
+}
+
+// ---------- rendering ----------
+
+function renderViews() {
+  const sel = $("#view");
+  sel.replaceChildren(h("option", { value: "" }, "Entire cluster"),
+    ...state.views.map((v) => h("option", { value: v.name }, v.name)));
+  sel.value = state.view;
+  const v = state.views.find((x) => x.name === state.view);
+  const desc = [];
+  if (v) {
+    desc.push(v.spec.namespaces?.length ? `namespaces: ${v.spec.namespaces.join(", ")}` : "all namespaces");
+    if (v.spec.nodeSelector) desc.push("node selector applied");
+    const ready = v.status.conditions?.find((c) => c.type === "Ready");
+    if (ready && ready.status !== "True") desc.push(`⚠ ${ready.reason}: ${ready.message}`);
+  }
+  $("#view-desc").textContent = desc.join(" · ");
+}
+
+function renderSummary() {
+  const s = state.snapshot.summary;
+  const tiles = [
+    h("div", { class: "tile" },
+      h("div", { class: "label" }, "Nodes ready"),
+      h("div", { class: "value" }, `${s.readyNodes} / ${s.nodes}`),
+      h("div", { class: `sub ${s.notReadyNodes ? "s-bad" : ""}` }, s.notReadyNodes ? `${s.notReadyNodes} not ready` : "all nodes ready")),
+    h("div", { class: "tile" },
+      h("div", { class: "label" }, "Pods"),
+      h("div", { class: "value" }, s.pods),
+      s.pods ? phaseBar(s.podPhases, s.pods) : h("div", { class: "sub" }, "no pods"),
+      s.unscheduledPods ? h("div", { class: "sub s-warn" }, `${s.unscheduledPods} unscheduled`) : null),
+    h("div", { class: "tile" },
+      h("div", { class: "label" }, "CPU requested"),
+      h("div", { class: "value" }, `${pct(s.requested.cpuMilli, s.allocatable.cpuMilli)}%`),
+      h("div", { class: "sub" }, `${fmtCPU(s.requested.cpuMilli)} of ${fmtCPU(s.allocatable.cpuMilli)} allocatable (${fmtCPU(s.capacity.cpuMilli)} capacity)`)),
+    h("div", { class: "tile" },
+      h("div", { class: "label" }, "Memory requested"),
+      h("div", { class: "value" }, `${pct(s.requested.memoryBytes, s.allocatable.memoryBytes)}%`),
+      h("div", { class: "sub" }, `${fmtBytes(s.requested.memoryBytes)} of ${fmtBytes(s.allocatable.memoryBytes)} allocatable (${fmtBytes(s.capacity.memoryBytes)} capacity)`)),
+  ];
+  $("#summary").replaceChildren(...tiles);
+}
+
+function renderNodes() {
+  const tbody = $("#nodes tbody");
+  const nodes = state.snapshot.nodes;
+  if (!nodes.length) {
+    tbody.replaceChildren(h("tr", {}, h("td", { colspan: 8, class: "empty" }, "No nodes match this view.")));
+    return;
+  }
+  tbody.replaceChildren(...nodes.map((n) => {
+    const select = () => selectNode(n.name);
+    return h("tr", {
+      class: n.name === state.node ? "selected" : "", tabindex: 0,
+      onclick: select, onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); select(); } },
+    },
+    h("td", {}, nodeBadge(n)),
+    h("td", { class: "mono" }, n.name),
+    h("td", {}, n.roles.length ? n.roles.map((r) => h("span", { class: "chip" }, r)) : h("span", { class: "muted" }, "–")),
+    h("td", {}, meter(n.requested.cpuMilli, n.allocatable.cpuMilli, fmtCPU, `capacity ${fmtCPU(n.capacity.cpuMilli)}, allocatable ${fmtCPU(n.allocatable.cpuMilli)}`)),
+    h("td", {}, meter(n.requested.memoryBytes, n.allocatable.memoryBytes, fmtBytes, `capacity ${fmtBytes(n.capacity.memoryBytes)}, allocatable ${fmtBytes(n.allocatable.memoryBytes)}`)),
+    h("td", { title: PHASES.map((p) => `${p}: ${n.podPhases[p] || 0}`).join("\n") },
+      `${n.podCount}`, n.allocatable.pods ? h("span", { class: "muted" }, ` / ${n.allocatable.pods}`) : null),
+    h("td", { class: "mono" }, n.kubeletVersion || "–"),
+    h("td", {}, fmtAge(n.createdAt)));
+  }));
+}
+
+function eventsTable(events, limit = 10) {
+  if (!events.length) return h("div", { class: "empty" }, "No recent events.");
+  if (events.length > limit) {
+    const box = h("div", {});
+    box.append(eventsTable(events.slice(0, limit), limit),
+      h("button", { type: "button", onclick: () => box.replaceChildren(eventsTable(events, Infinity)) }, `Show all ${events.length} events`));
+    return box;
+  }
+  return h("div", { class: "table-wrap" }, h("table", { class: "table" },
+    h("thead", {}, h("tr", {}, h("th", {}, "Type"), h("th", {}, "Reason"), h("th", {}, "Message"), h("th", {}, "Count"), h("th", {}, "Last seen"))),
+    h("tbody", {}, events.map((e) => h("tr", {},
+      h("td", {}, h("span", { class: `badge ${e.type === "Warning" ? "s-warn" : "s-info"}` }, e.type || "–")),
+      h("td", {}, e.reason),
+      h("td", { class: "wrap" }, e.message),
+      h("td", {}, e.count),
+      h("td", { title: e.lastSeen }, fmtAge(e.lastSeen)))))));
+}
+
+function renderNodeDetail(events) {
+  const sec = $("#node-detail");
+  const d = state.detail;
+  if (!d) { sec.hidden = true; return; }
+  sec.hidden = false;
+
+  const q = state.podFilter.toLowerCase();
+  const pods = d.pods.filter((p) => !q || `${p.namespace}/${p.name}`.toLowerCase().includes(q));
+
+  const podRows = pods.map((p) => {
+    const open = () => openPod(p);
+    return h("tr", { tabindex: 0, onclick: open, onkeydown: (e) => { if (e.key === "Enter") open(); } },
+      h("td", { class: "mono" }, p.namespace),
+      h("td", { class: "mono" }, p.name),
+      h("td", {}, phaseBadge(p)),
+      h("td", {}, p.ready),
+      h("td", { class: p.restarts > 0 ? "s-warn" : "" }, p.restarts),
+      h("td", { class: reasonClass(p) }, p.reason || ""),
+      h("td", {}, fmtAge(p.createdAt)));
+  });
+
+  sec.replaceChildren(
+    h("div", { class: "card-head" },
+      h("h2", {}, h("span", { class: "mono" }, d.name)), nodeBadge(d),
+      h("span", { class: "spacer" }),
+      h("button", { type: "button", onclick: () => selectNode("") }, "Close")),
+
+    h("div", { class: "grid-2" },
+      h("div", {},
+        h("h3", {}, "Node"),
+        h("dl", { class: "kv" },
+          h("dt", {}, "Internal IP"), h("dd", { class: "mono" }, d.internalIP || "–"),
+          h("dt", {}, "Kubelet"), h("dd", { class: "mono" }, d.kubeletVersion || "–"),
+          h("dt", {}, "OS image"), h("dd", {}, d.osImage || "–"),
+          h("dt", {}, "Architecture"), h("dd", {}, d.architecture || "–"),
+          h("dt", {}, "Roles"), h("dd", {}, d.roles.join(", ") || "–"),
+          h("dt", {}, "Taints"), h("dd", { class: "mono" }, d.taints?.join(", ") || "none"),
+          h("dt", {}, "Age"), h("dd", {}, fmtAge(d.createdAt))),
+        h("h3", {}, "Resources"),
+        h("table", { class: "table" },
+          h("thead", {}, h("tr", {}, h("th", {}), h("th", {}, "Capacity"), h("th", {}, "Allocatable"), h("th", {}, "Requested"))),
+          h("tbody", {},
+            h("tr", {}, h("td", {}, "CPU"), h("td", {}, fmtCPU(d.capacity.cpuMilli)), h("td", {}, fmtCPU(d.allocatable.cpuMilli)),
+              h("td", {}, meter(d.requested.cpuMilli, d.allocatable.cpuMilli, fmtCPU))),
+            h("tr", {}, h("td", {}, "Memory"), h("td", {}, fmtBytes(d.capacity.memoryBytes)), h("td", {}, fmtBytes(d.allocatable.memoryBytes)),
+              h("td", {}, meter(d.requested.memoryBytes, d.allocatable.memoryBytes, fmtBytes))),
+            h("tr", {}, h("td", {}, "Pods"), h("td", {}, d.capacity.pods || "–"), h("td", {}, d.allocatable.pods || "–"),
+              h("td", {}, d.allocatable.pods ? meter(d.podCount, d.allocatable.pods, String) : d.podCount))))),
+      h("div", {},
+        h("h3", {}, "Conditions"),
+        h("table", { class: "table" },
+          h("thead", {}, h("tr", {}, h("th", {}, "Type"), h("th", {}, "Status"), h("th", {}, "Reason"), h("th", {}, "Since"))),
+          h("tbody", {}, d.conditions.map((c) => {
+            // Ready=True is healthy; for pressure conditions True is bad.
+            const healthy = c.type === "Ready" ? c.status === "True" : c.status === "False";
+            return h("tr", { title: c.message },
+              h("td", {}, c.type),
+              h("td", {}, h("span", { class: `badge ${healthy ? "s-ok" : c.status === "Unknown" ? "s-warn" : "s-bad"}` }, c.status)),
+              h("td", {}, c.reason || ""),
+              h("td", {}, fmtAge(c.lastTransitionTime)));
+          }))))),
+
+    h("h3", {}, `Pods (${d.pods.length})`),
+    h("div", { class: "toolbar" },
+      h("input", {
+        type: "search", placeholder: "Filter pods…", value: state.podFilter, "aria-label": "Filter pods",
+        oninput: (e) => { state.podFilter = e.target.value; renderNodeDetail(lastNodeEvents); restoreFocus("#pod-filter"); }, id: "pod-filter",
+      })),
+    h("div", { class: "table-wrap" },
+      h("table", { class: "table clickable" },
+        h("thead", {}, h("tr", {}, ["Namespace", "Name", "Phase", "Ready", "Restarts", "Reason", "Age"].map((t) => h("th", {}, t)))),
+        h("tbody", {}, podRows.length ? podRows : h("tr", {}, h("td", { colspan: 7, class: "empty" }, "No pods."))))),
+
+    h("h3", {}, "Node events"),
+    events ? eventsTable(events) : h("div", { class: "muted" }, "Loading…"));
+}
+
+function restoreFocus(sel) {
+  const el = $(sel);
+  if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
+}
+
+// ---------- pod dialog: details, events, logs ----------
+
+let logAbort = null;
+
+function openPod(p) {
+  state.pod = p;
+  const dlg = $("#pod-dialog");
+  $("#pod-title").replaceChildren(h("span", { class: "mono" }, `${p.namespace}/${p.name}`), " ", phaseBadge(p));
+
+  const containerSel = h("select", { "aria-label": "Container" }, p.containers.map((c) => h("option", { value: c.name }, c.name)));
+  const tailSel = h("select", { "aria-label": "Lines" }, [100, 500, 2000].map((n) => h("option", { value: n, selected: n === 500 }, `last ${n} lines`)));
+  const follow = h("input", { type: "checkbox", id: "log-follow" });
+  const previous = h("input", { type: "checkbox", id: "log-prev" });
+  const out = h("pre", { class: "logs", "aria-live": "polite" }, "");
+  const eventsBox = h("div", {}, h("div", { class: "muted" }, "Loading…"));
+
+  const load = () => loadLogs(p, containerSel.value, tailSel.value, follow.checked, previous.checked, out);
+  [containerSel, tailSel, follow, previous].forEach((el) => el.addEventListener("change", load));
+
+  $("#pod-body").replaceChildren(
+    h("div", { class: "grid-2" },
+      h("dl", { class: "kv" },
+        h("dt", {}, "Node"), h("dd", { class: "mono" }, p.nodeName || "unscheduled"),
+        h("dt", {}, "Pod IP"), h("dd", { class: "mono" }, p.podIP || "–"),
+        h("dt", {}, "Ready"), h("dd", {}, p.ready),
+        h("dt", {}, "Restarts"), h("dd", {}, p.restarts),
+        h("dt", {}, "Age"), h("dd", {}, fmtAge(p.createdAt))),
+      h("div", {})),
+    h("h3", {}, "Containers"),
+    h("div", { class: "table-wrap" }, h("table", { class: "table" },
+      h("thead", {}, h("tr", {}, ["Name", "Image", "State", "Ready", "Restarts", "Reason"].map((t) => h("th", {}, t)))),
+      h("tbody", {}, p.containers.map((c) => h("tr", {},
+        h("td", { class: "mono" }, c.name), h("td", { class: "mono wrap" }, c.image), h("td", {}, c.state),
+        h("td", {}, c.ready ? "yes" : "no"), h("td", {}, c.restarts), h("td", { class: "s-bad" }, c.reason || "")))))),
+    h("h3", {}, "Events"),
+    eventsBox,
+    h("h3", {}, "Logs"),
+    h("div", { class: "toolbar" },
+      containerSel, tailSel,
+      h("label", {}, follow, " follow"),
+      h("label", {}, previous, " previous container"),
+      h("button", { type: "button", onclick: load }, "Reload")),
+    out);
+
+  dlg.showModal();
+  load();
+  api(`/api/namespaces/${encodeURIComponent(p.namespace)}/pods/${encodeURIComponent(p.name)}/events`)
+    .then((evs) => eventsBox.replaceChildren(eventsTable(evs)))
+    .catch((err) => eventsBox.replaceChildren(h("div", { class: "s-bad" }, err.message)));
+}
+
+async function loadLogs(p, container, tail, follow, previous, out) {
+  if (logAbort) logAbort.abort();
+  logAbort = new AbortController();
+  out.textContent = "Loading…";
+  const qs = new URLSearchParams({ container, tailLines: tail, follow, previous });
+  try {
+    const res = await fetch(`/api/namespaces/${encodeURIComponent(p.namespace)}/pods/${encodeURIComponent(p.name)}/logs?${qs}`, { signal: logAbort.signal });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new Error(body.error || res.statusText);
+    }
+    out.textContent = "";
+    // Stream the body so `follow` shows lines as they arrive.
+    const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      const atBottom = out.scrollTop + out.clientHeight >= out.scrollHeight - 8;
+      out.append(value);
+      if (atBottom) out.scrollTop = out.scrollHeight;
+    }
+    if (!out.textContent) out.textContent = "(no log output)";
+  } catch (err) {
+    if (err.name !== "AbortError") out.textContent = `Could not load logs: ${err.message}`;
+  }
+}
+
+$("#pod-close").addEventListener("click", () => $("#pod-dialog").close());
+$("#pod-dialog").addEventListener("close", () => { if (logAbort) logAbort.abort(); state.pod = null; });
+
+// ---------- data loading ----------
+
+let lastNodeEvents = null;
+
+async function refresh() {
+  try {
+    const [views, snapshot] = await Promise.all([api("/api/views"), api(`/api/cluster${viewQS()}`)]);
+    state.views = views;
+    state.snapshot = snapshot;
+    renderViews();
+    renderSummary();
+    renderNodes();
+    if (state.node) await loadNode(false);
+    showError(null);
+  } catch (err) {
+    showError(err);
+  }
+}
+
+async function loadNode(withEvents) {
+  if (!state.node) { state.detail = null; renderNodeDetail(null); return; }
+  try {
+    state.detail = await api(`/api/nodes/${encodeURIComponent(state.node)}${viewQS()}`);
+    if (withEvents) {
+      lastNodeEvents = null;
+      renderNodeDetail(null);
+      lastNodeEvents = await api(`/api/nodes/${encodeURIComponent(state.node)}/events`).catch(() => []);
+    }
+    renderNodeDetail(lastNodeEvents);
+  } catch (err) {
+    // e.g. the node was deleted or is outside the selected view.
+    state.node = "";
+    state.detail = null;
+    writeHash();
+    renderNodeDetail(null);
+    renderNodes();
+    showError(err);
+  }
+}
+
+function selectNode(name) {
+  state.node = state.node === name ? "" : name;
+  state.podFilter = "";
+  writeHash();
+  renderNodes();
+  loadNode(true).then(() => { if (state.node) $("#node-detail").scrollIntoView({ behavior: "smooth", block: "start" }); });
+}
+
+$("#view").addEventListener("change", (e) => {
+  state.view = e.target.value;
+  writeHash();
+  refresh();
+});
+
+// ---------- live updates (SSE) with polling fallback ----------
+
+function connectLive() {
+  const live = $("#live");
+  const text = $("#live-text");
+  let pending = null;
+  const es = new EventSource("/api/stream");
+  es.addEventListener("hello", () => { live.className = "live on"; text.textContent = "live"; });
+  es.addEventListener("change", () => {
+    // The server already coalesces; a small client debounce avoids overlapping fetches.
+    clearTimeout(pending);
+    pending = setTimeout(refresh, 150);
+  });
+  es.onerror = () => { live.className = "live off"; text.textContent = "reconnecting…"; };
+}
+// Safety net if SSE is blocked by a proxy: refresh periodically anyway.
+setInterval(() => { if ($("#live").className !== "live on") refresh(); }, 15000);
+
+window.addEventListener("hashchange", () => { readHash(); refresh().then(() => loadNode(true)); });
+
+readHash();
+refresh().then(() => loadNode(true));
+connectLive();
