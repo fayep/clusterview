@@ -32,7 +32,7 @@ jobs:
       pr: ${{ steps.pr.outputs.number }}
       created: ${{ steps.push.outputs.created }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
