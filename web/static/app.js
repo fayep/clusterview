@@ -144,22 +144,27 @@ function meter(used, total, fmt, title) {
     h("div", { class: "txt" }, `${fmt(used)} / ${fmt(total)} (${p}%)`));
 }
 
-// conditionHealth interprets a node condition's status. For Ready, True is healthy; for the
-// kubelet's *Pressure conditions, NetworkUnavailable and conditions added by tools such as
-// node-problem-detector, True reports a problem.
+// conditionHealth interprets a node condition's status. Whether True is good or bad depends
+// on the condition, so it is inferred from the type name (ignoring a "domain/" prefix, as in
+// "doks.kubernetes.io/CiliumAgentReady"): readiness-style names are healthy when True,
+// pressure and problem-detector names (kubelet, node-problem-detector) are unhealthy when True.
+// For other names the raw status is shown without a health judgement.
+const POSITIVE_CONDITION = /(Ready|Available|Healthy)$/;
+const NEGATIVE_CONDITION = /(Pressure|Unavailable|Problem|Deadlock|ReadonlyFilesystem|^Frequent.*Restart|^Corrupt)/;
 function conditionHealth(c) {
-  if (c.status === "Unknown" || (c.status !== "True" && c.status !== "False")) {
-    return { cls: "s-warn", text: "Unknown" };
-  }
+  if (c.status !== "True" && c.status !== "False") return { cls: "s-warn", text: "Unknown" };
   const isTrue = c.status === "True";
-  if (c.type === "Ready") return isTrue ? { cls: "s-ok", text: "Ready" } : { cls: "s-bad", text: "Not ready" };
-  if (c.type.endsWith("Pressure")) {
+  const name = c.type.slice(c.type.lastIndexOf("/") + 1);
+  if (name === "Ready") return isTrue ? { cls: "s-ok", text: "Ready" } : { cls: "s-bad", text: "Not ready" };
+  if (name.endsWith("Pressure")) {
     return isTrue ? { cls: "s-bad", text: "Under pressure" } : { cls: "s-ok", text: "No pressure" };
   }
-  if (c.type === "NetworkUnavailable") {
+  if (name === "NetworkUnavailable") {
     return isTrue ? { cls: "s-bad", text: "Network unavailable" } : { cls: "s-ok", text: "Network available" };
   }
-  return isTrue ? { cls: "s-bad", text: "Problem" } : { cls: "s-ok", text: "OK" };
+  if (NEGATIVE_CONDITION.test(name)) return isTrue ? { cls: "s-bad", text: "Problem" } : { cls: "s-ok", text: "OK" };
+  if (POSITIVE_CONDITION.test(name)) return isTrue ? { cls: "s-ok", text: "OK" } : { cls: "s-bad", text: "Problem" };
+  return { cls: "s-info", text: c.status };
 }
 
 function nodeBadge(n) {
