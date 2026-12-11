@@ -146,6 +146,12 @@ docker-build: ## Build the container image ($(IMG))
 docker-push: ## Push the container image ($(IMG))
 	docker push $(IMG)
 
+.PHONY: changelog
+changelog: ## Write the changelog for all release tags to dist/CHANGELOG.md
+	@mkdir -p dist
+	hack/changelog.sh > dist/CHANGELOG.md
+	@echo "wrote dist/CHANGELOG.md"
+
 .PHONY: manifests
 manifests: ## Render a single install manifest for $(IMG) / $(VERSION) into dist/install.yaml
 	@mkdir -p dist

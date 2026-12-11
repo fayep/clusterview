@@ -3,17 +3,21 @@
 #
 #   hack/release-notes.sh TAG [PREVIOUS] [IMAGE_REF]
 #
-# Commits are grouped by intent from their subject line (Added / Fixed / Changed), merge
-# commits are summarized as "merged branches", and a one-paragraph summary leads the notes.
+# Commits are grouped by intent from their subject line (Added / Fixed / Changed), merged pull
+# requests and branches are listed, and a one-paragraph summary leads the notes.
 # Env: GITHUB_REPOSITORY (owner/repo) enables compare, install and pull request links.
-#      BUMP (major|minor|patch), SOURCE_BRANCH and PR_NUMBER, when set, describe the merged pull
-#      request; otherwise the bump and branches are derived from merge commits in the range.
+#      BUMP (major|minor|patch) sets the headline; otherwise it is derived from the merged
+#      branches. SOURCE_BRANCH and PR_NUMBER add the triggering pull request if its merge
+#      commit doesn't name it (squash and rebase merges).
+#      FORMAT=changelog emits a dated "## [X.Y.Z] - YYYY-MM-DD" section without install and
+#      image details, for hack/changelog.sh.
 set -euo pipefail
 
 tag=${1:?usage: release-notes.sh TAG [PREVIOUS] [IMAGE_REF]}
 prev=${2:-}
 image=${3:-}
 repo=${GITHUB_REPOSITORY:-}
+format=${FORMAT:-release}
 version=${tag#v}
 
 range=$tag
@@ -21,15 +25,27 @@ range=$tag
 
 # Written for bash 3.2 (stock macOS) as well as CI: no mapfile, and empty arrays are expanded
 # with ${a[@]+"${a[@]}"} so `set -u` doesn't treat them as unbound.
-subjects=() branches=()
+subjects=()
 while IFS= read -r line; do [[ -n "$line" ]] && subjects+=("$line"); done \
   < <(git log --no-merges --reverse --format='%s' "$range")
-# shellcheck source=hack/next-version.sh
-source "$(dirname "$0")/next-version.sh"   # for source_branch
-while IFS= read -r c; do
-  b=$(source_branch "$c")
-  [[ -n "$b" ]] && branches+=("$b")
-done < <(git log --merges --reverse --format=%H "$range")
+
+# merged: "branch|pr" for each merged pull request or branch, oldest first.
+merged=()
+add_merged() { # branch pr
+  local m
+  for m in ${merged[@]+"${merged[@]}"}; do [[ "${m%%|*}" == "$1" ]] && return 0; done
+  merged+=("$1|$2")
+}
+while IFS= read -r s; do
+  if [[ "$s" =~ ^Merge\ pull\ request\ \#([0-9]+)\ from\ [^/]+/(.+)$ ]]; then
+    add_merged "${BASH_REMATCH[2]}" "${BASH_REMATCH[1]}"
+  elif [[ "$s" =~ ^Merge\ branch\ \'([^\']+)\' ]]; then
+    add_merged "${BASH_REMATCH[1]}" ""
+  fi
+done < <(git log --merges --reverse --format=%s "$range")
+if [[ -n "${SOURCE_BRANCH:-}" ]]; then
+  add_merged "$SOURCE_BRANCH" "${PR_NUMBER:-}"
+fi
 
 added=() fixed=() changed=() breaking=()
 for s in ${subjects[@]+"${subjects[@]}"}; do
@@ -46,19 +62,19 @@ for s in ${subjects[@]+"${subjects[@]}"}; do
 done
 
 kind=${BUMP:-}
-if [[ -n "${SOURCE_BRANCH:-}" ]]; then
-  branches=("$SOURCE_BRANCH")
+if [[ -z "$kind" ]]; then
+  kind="patch"
+  for m in ${merged[@]+"${merged[@]}"}; do
+    case "${m%%|*}" in
+      breaking/*) kind="major" ;;
+      feature/*) [[ "$kind" == patch ]] && kind="minor" ;;
+    esac
+  done
 fi
-[[ -n "$kind" ]] || kind="patch"
-[[ -n "${BUMP:-}" ]] || for b in ${branches[@]+"${branches[@]}"}; do
-  case "$b" in
-    breaking/*) kind="major" ;;
-    feature/*) [[ "$kind" == patch ]] && kind="minor" ;;
-  esac
-done
 [[ -z "$prev" ]] && kind="initial"
 
-plural() { if (($1 == 1)); then echo "$1 $2"; else echo "$1 ${2}s"; fi; }
+# plural N SINGULAR [PLURAL]: "1 fix", "2 fixes"; PLURAL defaults to SINGULAR + "s".
+plural() { if (($1 == 1)); then echo "$1 $2"; else echo "$1 ${3:-${2}s}"; fi; }
 
 stats=""
 if [[ -n "$prev" ]]; then
@@ -66,7 +82,16 @@ if [[ -n "$prev" ]]; then
 fi
 
 {
-  echo "## ClusterView $version"
+  if [[ "$format" == changelog ]]; then
+    date=$(git log -1 --format=%cs "$tag^{commit}")
+    if [[ -n "$repo" ]]; then
+      echo "## [$version](https://github.com/$repo/releases/tag/$tag) - $date"
+    else
+      echo "## [$version] - $date"
+    fi
+  else
+    echo "## ClusterView $version"
+  fi
   echo
   case "$kind" in
     initial) echo "First release of ClusterView." ;;
@@ -76,11 +101,11 @@ fi
   esac
   echo
   summary="This release contains $(plural "${#subjects[@]}" commit)"
-  ((${#branches[@]})) && summary+=" from $(plural "${#branches[@]}" "merged branch")"
+  ((${#merged[@]})) && summary+=" from $(plural "${#merged[@]}" "merged branch" "merged branches")"
   parts=()
   ((${#breaking[@]})) && parts+=("$(plural "${#breaking[@]}" "breaking change")")
   ((${#added[@]})) && parts+=("$(plural "${#added[@]}" addition)")
-  ((${#fixed[@]})) && parts+=("$(plural "${#fixed[@]}" fix)" )
+  ((${#fixed[@]})) && parts+=("$(plural "${#fixed[@]}" fix fixes)")
   ((${#changed[@]})) && parts+=("$(plural "${#changed[@]}" "other change")")
   if ((${#parts[@]})); then
     joined=$(printf '%s, ' "${parts[@]}")
@@ -91,10 +116,13 @@ fi
   echo "$summary"
   echo
 
+  # In a changelog, version sections are "##", so these become "####".
+  h="###"
+  [[ "$format" == changelog ]] && h="####"
   section() { # title items...
     local title=$1; shift
     (($#)) || return 0
-    echo "### $title"
+    echo "$h $title"
     for item in "$@"; do echo "- $item"; done
     echo
   }
@@ -103,33 +131,42 @@ fi
   section "Fixed" ${fixed[@]+"${fixed[@]}"}
   section "Changed" ${changed[@]+"${changed[@]}"}
 
-  if ((${#branches[@]})); then
-    echo "### Merged branches"
-    for b in ${branches[@]+"${branches[@]}"}; do echo "- \`$b\`"; done
-    if [[ -n "${PR_NUMBER:-}" && -n "$repo" ]]; then
-      echo "- Pull request: https://github.com/$repo/pull/$PR_NUMBER"
-    fi
+  if ((${#merged[@]})); then
+    echo "$h Merged"
+    for m in "${merged[@]}"; do
+      b=${m%%|*} pr=${m#*|}
+      if [[ -n "$pr" && -n "$repo" ]]; then
+        echo "- \`$b\` ([#$pr](https://github.com/$repo/pull/$pr))"
+      elif [[ -n "$pr" ]]; then
+        echo "- \`$b\` (#$pr)"
+      else
+        echo "- \`$b\`"
+      fi
+    done
     echo
   fi
 
-  echo "### Install"
-  echo
-  echo '```sh'
-  if [[ -n "$repo" ]]; then
-    echo "kubectl apply --server-side -f https://github.com/$repo/releases/download/$tag/install.yaml"
-    echo "kubectl wait --for=condition=Established crd/clusterviews.clusterview.example.com"
-    echo "kubectl apply -f https://github.com/$repo/releases/download/$tag/clusterview-samples.yaml"
-  else
-    echo "kubectl apply --server-side -f install.yaml"
-    echo "kubectl apply -f clusterview-samples.yaml"
-  fi
-  echo '```'
-  echo
-  if [[ -n "$image" ]]; then
-    echo "**Image:** \`$image\` (multi-arch: linux/amd64, linux/arm64; signed with cosign keyless, SBOM and provenance attached)"
+  if [[ "$format" != changelog ]]; then
+    echo "### Install"
     echo
+    echo '```sh'
+    if [[ -n "$repo" ]]; then
+      echo "kubectl apply --server-side -f https://github.com/$repo/releases/download/$tag/install.yaml"
+      echo "kubectl wait --for=condition=Established crd/clusterviews.clusterview.example.com"
+      echo "kubectl apply -f https://github.com/$repo/releases/download/$tag/clusterview-samples.yaml"
+    else
+      echo "kubectl apply --server-side -f install.yaml"
+      echo "kubectl apply -f clusterview-samples.yaml"
+    fi
+    echo '```'
+    echo
+    if [[ -n "$image" ]]; then
+      echo "**Image:** \`$image\` (multi-arch: linux/amd64, linux/arm64; signed with cosign keyless, SBOM and provenance attached)"
+      echo
+    fi
   fi
   if [[ -n "$repo" && -n "$prev" ]]; then
     echo "**Full changelog:** https://github.com/$repo/compare/$prev...$tag"
+    if [[ "$format" == changelog ]]; then echo; fi
   fi
 }

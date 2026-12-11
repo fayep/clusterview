@@ -129,6 +129,31 @@ has "PR branch listed" '- `feature/exporter`'
 has "PR link" "https://github.com/o/r/pull/42"
 has "squash commit listed" "- Add exporter (#42)"
 
+echo "integration: multiple merged pull requests, plurals"
+merge_from fix/one "Merge pull request #51 from someone/fix/one"
+merge_from feature/two "Merge pull request #52 from someone/feature/two"
+commit -m "Fix crash A"
+commit -m "Fix crash B"
+git tag v2.2.0
+notes=$(GITHUB_REPOSITORY=o/r "$HACK/release-notes.sh" v2.2.0 v2.1.0)
+has "both PRs listed (1)" "[#51](https://github.com/o/r/pull/51)"
+has "both PRs listed (2)" "[#52](https://github.com/o/r/pull/52)"
+has "plural of fix" "2 fixes"
+has "plural of merged branch" "from 2 merged branches"
+has "bump derived from merged branches" "Minor release"
+
+echo "integration: changelog"
+log=$(GITHUB_REPOSITORY=o/r "$HACK/changelog.sh")
+sections=$(grep -E '^## \[' <<<"$log" | sed -E 's/^## \[([^]]+)\].*/\1/' | tr '\n' ' ')
+check "newest first, semver order, no pre-releases" "$sections" \
+  "2.2.0 2.1.0 2.0.1 2.0.0 1.12.0 1.11.0 1.10.0 1.1.0 1.0.1 1.0.0 0.2.0 0.1.1 0.1.0 "
+notes=$log
+has "changelog title" "# Changelog"
+has "section links to release" "## [2.2.0](https://github.com/o/r/releases/tag/v2.2.0) - "
+has "subsections nested under versions" "#### Fixed"
+has "first release has no compare link" "First release of ClusterView."
+if grep -q "### Install" <<<"$log"; then check "no install blocks in changelog" present absent; else check "no install blocks in changelog" absent absent; fi
+
 echo
 if ((failures)); then echo "$failures failure(s)"; exit 1; fi
 echo "all release script tests passed"
