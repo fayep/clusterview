@@ -68,5 +68,6 @@ cat <<EOF
 Done. Remaining manual steps:
   - After the first release, make the container package public if reviewers should pull it
     without logging in: https://github.com/users/${repo%%/*}/packages/container/${repo##*/}/settings
-  - Publish v0.1.0 from the current main:  gh workflow run tag-release.yml -R $repo
+  - Releases happen when pull requests are merged. To release the current main by hand:
+      gh workflow run tag-release.yml -R $repo
 EOF
