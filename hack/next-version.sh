@@ -10,10 +10,10 @@
 #   - No existing vX.Y.Z tag: the first release is 0.1.0.
 #   - The bump comes from the branch that was merged into main:
 #       breaking/*  -> major     feature/*  -> minor     anything else -> patch
-#   - The branch is --branch if given (the tag-release workflow passes the merged pull
-#     request's head branch, which works for merge, squash and rebase merges). Otherwise it is
-#     read from COMMIT's "Merge pull request #N from <owner>/<b>" or "Merge branch '<b>'"
-#     subject. No branch means a patch.
+#   - The branch is --branch if given (the tag-release workflow passes the head branch of the
+#     pull request the commit belongs to, which works for merge, squash and rebase merges).
+#     Otherwise it is read from COMMIT's "Merge pull request #N from <owner>/<b>" or
+#     "Merge branch '<b>'" subject. No branch means a patch.
 #   - If COMMIT already carries a release tag, that tag is reported with bump=none so reruns
 #     are idempotent.
 set -euo pipefail

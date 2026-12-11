@@ -149,7 +149,7 @@ deploy/                CRD, RBAC, Deployment, Service, samples, optional LoadBal
 internal/version/      build metadata set via -ldflags (version, commit, date)
 hack/                  kind config, e2e smoke test, no-cluster dev env, git hooks,
                        release scripts (next-version, release-notes) + tests
-.github/workflows/     ci (PRs) → checks; tag-release (on PR merge) → release
+.github/workflows/     ci (PRs) → checks; tag-release (on push to main) → release
 ```
 
 ## The ClusterView resource
@@ -378,8 +378,9 @@ proxy (e.g. oauth2-proxy), restrict `loadBalancerSourceRanges`, or disable logs 
         └─ e2e:    build image, deploy to kind, hack/e2e.sh
 
  pull request merged into main (by a person, or by GitHub auto-merge / merge queue)
-   └─ tag-release.yml
-        tag     : next semver from the PR's head branch, annotated tag on the merge commit
+   └─ push to main → tag-release.yml
+        tag     : find the PR for the pushed commit, next semver from its head branch,
+                  annotated tag on that commit
         release : release.yml: make verify on that commit, image, signature, notes, GitHub release
 ```
 
@@ -397,13 +398,14 @@ queue (`merge_group` is already handled by `ci.yml`) work with this unchanged.
 | `feature/*` | minor | 0.4.2 → 0.5.0 |
 | anything else | patch | 0.4.2 → 0.4.3 |
 
-The first release is **0.1.0**. The branch is the merged pull request's head branch, so the
-bump is the same for merge, squash and rebase merges. A manual run of *Tag release*
-(`workflow_dispatch`) releases the current `main` instead, reading the branch from a "Merge pull
-request … from owner/feature/x" subject if there is one (otherwise patch). Tagging is
-idempotent: an already-tagged commit is skipped. Run `make version` to see what the current
-checkout would be released as. Direct pushes to `main` aren't released automatically; use
-branch protection to require pull requests.
+The first release is **0.1.0**. *Tag release* runs on every push to `main` and looks up the
+pull request the pushed commit belongs to (`GET /repos/{repo}/commits/{sha}/pulls`). The bump
+comes from that pull request's head branch, so it is the same for merge, squash and rebase
+merges. A commit with no pull request (only possible if the ruleset is bypassed) takes the
+branch from a "Merge pull request … from owner/feature/x" subject, otherwise it is a patch. A
+manual run (`workflow_dispatch`) does the same for the current `main`. Tagging is idempotent: an
+already-tagged commit is skipped. Run `make version` to see what the current checkout would be
+released as.
 
 **One version, everywhere.** `internal/version` holds `Version`, `Commit` and `BuildDate`,
 set at link time with `-ldflags -X`:
@@ -448,9 +450,10 @@ Rulesets need a public repository or a paid plan. Making the GHCR package public
 step in the package settings; the script prints the link.
 
 Tags pushed with `GITHUB_TOKEN` don't trigger workflows, so *Tag release* calls the release
-workflow directly. *Tag release* uses `pull_request_target` so it can tag merges of PRs from
-forks too; it only ever checks out the merge commit on `main` (already-merged code) and treats
-the head branch name as data.
+workflow directly. Because it runs on the push to `main` rather than on a pull request event, it
+always runs with the base repository's token, including for merged pull requests from forks.
+That's why it doesn't need `pull_request_target`, which GitHub restricts on public repositories
+by default.
 
 Dependabot keeps Go modules, actions and the base image current.
 
