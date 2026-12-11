@@ -81,12 +81,17 @@ kubectl apply -f deploy/samples/
 ```
 
 **From a release:** each release (see [the pipeline](#pull-request--main--release-pipeline))
-attaches an `install.yaml` that's pinned to the signed image digest, plus the samples:
+attaches an `install.yaml` that's pinned to the signed image digest, the samples and the full
+`CHANGELOG.md`. The `latest` URLs always point at the newest release; replace
+`latest/download` with `download/vX.Y.Z` to pin one:
 
 ```sh
-kubectl apply --server-side -f https://github.com/fayep/clusterview/releases/download/v0.1.0/install.yaml
-kubectl apply -f https://github.com/fayep/clusterview/releases/download/v0.1.0/clusterview-samples.yaml
+kubectl apply --server-side -f https://github.com/fayep/clusterview/releases/latest/download/install.yaml
+kubectl wait --for=condition=Established crd/clusterviews.clusterview.example.com
+kubectl apply -f https://github.com/fayep/clusterview/releases/latest/download/clusterview-samples.yaml
 ```
+
+Changelog: https://github.com/fayep/clusterview/releases/latest/download/CHANGELOG.md
 
 To remove everything: `make undeploy`.
 
@@ -133,6 +138,7 @@ kubectl -n clusterview-system get svc clusterview-public -w   # wait for EXTERNA
 | `make verify` | Everything CI's verify job runs: generated-file drift, lint, all tests. |
 | `make hooks` | Installs a pre-commit hook (generated-file drift + lint + unit tests). |
 | `hack/github-setup.sh` | One-time GitHub repository configuration (token permissions, ruleset, auto-merge). |
+| `make changelog` | Writes the full changelog for all release tags to `dist/CHANGELOG.md`. |
 | `make version` | Shows the version a build would get and what the next release would be. |
 | `make help` | Lists all targets. |
 
@@ -436,7 +442,10 @@ version the image was built with.
   request's checks ran, so nothing is published without passing the gate. (Enable "Require
   branches to be up to date" or the merge queue if you also want e2e to have run against the
   exact merge commit.)
-- The notes name the pull request's branch and link the pull request.
+- The notes list every pull request merged since the previous release, with links.
+- Attaches `CHANGELOG.md`: the notes of every release, newest first, generated from git
+  history by `hack/changelog.sh`. It isn't committed to the repository, since `main` only
+  changes through pull requests.
 
 **Repository settings:** run `hack/github-setup.sh` once, with `gh` authenticated as a repo
 admin. It is idempotent and sets:

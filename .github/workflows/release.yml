@@ -2,7 +2,8 @@ name: Release
 
 # Publishes a release for a semver tag: a multi-arch image whose binary reports that version
 # (internal/version, set via -ldflags), signed with cosign, plus a GitHub release with
-# summarized notes (hack/release-notes.sh) and a digest-pinned install manifest.
+# summarized notes (hack/release-notes.sh), the full changelog (hack/changelog.sh) and a
+# digest-pinned install manifest.
 # Normally called by tag-release; pushing a vX.Y.Z tag by hand also works. Every release first
 # passes `make verify` on the tagged commit itself.
 on:
@@ -129,6 +130,7 @@ jobs:
           make manifests IMG="$IMG" VERSION="$VERSION"
           cp deploy/samples/clusterview.yaml dist/clusterview-samples.yaml
           hack/release-notes.sh "$TAG" "$PREVIOUS" "$IMG" > dist/release-notes.md
+          hack/changelog.sh > dist/CHANGELOG.md
           cat dist/release-notes.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Publish GitHub release
@@ -137,5 +139,5 @@ jobs:
           TAG: ${{ steps.v.outputs.tag }}
           VERSION: ${{ steps.v.outputs.version }}
         run: |
-          gh release create "$TAG" dist/install.yaml dist/clusterview-samples.yaml \
+          gh release create "$TAG" dist/install.yaml dist/clusterview-samples.yaml dist/CHANGELOG.md \
             --verify-tag --title "ClusterView $VERSION" --notes-file dist/release-notes.md

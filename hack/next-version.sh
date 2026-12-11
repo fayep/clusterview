@@ -23,7 +23,12 @@ SEMVER_TAG_RE='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
 
 # latest_tag: highest vX.Y.Z tag reachable in the repo (pre-release tags are ignored).
 latest_tag() {
-  git tag --list 'v*' | grep -E "$SEMVER_TAG_RE" | sort -t. -k1,1V -k2,2n -k3,3n | tail -n1 || true
+  semver_tags | tail -n1
+}
+
+# semver_tags: all vX.Y.Z tags in ascending semver order (pre-release tags are ignored).
+semver_tags() {
+  git tag --list 'v*' | grep -E "$SEMVER_TAG_RE" | sort -t. -k1,1V -k2,2n -k3,3n || true
 }
 
 # source_branch COMMIT: the merged branch name, or empty for a direct commit.
