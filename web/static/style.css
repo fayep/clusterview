@@ -87,7 +87,7 @@ main { max-width: 1400px; margin: 0 auto; padding: 20px 24px 48px; display: grid
 .table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
 .table th, .table td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); white-space: nowrap; vertical-align: middle; }
 .table th { font-size: 12px; font-weight: 600; color: var(--muted); }
-.table td.wrap { white-space: normal; }
+.table td.wrap { white-space: normal; min-width: 8ch; }
 .table.clickable tbody tr { cursor: pointer; }
 .table.clickable tbody tr:hover { background: var(--surface-2); }
 .table tbody tr.selected { background: var(--sel); }
@@ -138,6 +138,9 @@ tr:hover .copy, .copyable:hover .copy, .version:hover .copy, .copy:focus-visible
 .kv dt { color: var(--muted); }
 .kv dd { margin: 0; }
 .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 8px 32px; }
+/* Grid items default to min-width: auto, which lets wide content overflow its column. */
+.grid-2 > * { min-width: 0; }
+.small { font-size: 12px; }
 
 .toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }
 
