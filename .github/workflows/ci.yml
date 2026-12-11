@@ -1,8 +1,8 @@
 name: CI
 
-# Runs the full checks on every pull request (and in the merge queue, if enabled). Make the
-# jobs "Checks / Generate, lint, test", "Checks / Fuzz" and "Checks / Build image and e2e on
-# kind" required status checks on main so that only passing pull requests can be merged.
+# Runs the full checks on every pull request (and in the merge queue, if enabled). The check
+# runs are named "<job id below> / <job name in checks.yml>"; hack/github-setup.sh makes them
+# required on main and must be updated if either name changes.
 on:
   pull_request:
   merge_group:

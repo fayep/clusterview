@@ -132,6 +132,7 @@ kubectl -n clusterview-system get svc clusterview-public -w   # wait for EXTERNA
 | `make generate` | Regenerates deepcopy code, the CRD and the ClusterRole from Go markers. |
 | `make verify` | Everything CI's verify job runs: generated-file drift, lint, all tests. |
 | `make hooks` | Installs a pre-commit hook (generated-file drift + lint + unit tests). |
+| `hack/github-setup.sh` | One-time GitHub repository configuration (token permissions, ruleset, auto-merge). |
 | `make version` | Shows the version a build would get and what the next release would be. |
 | `make help` | Lists all targets. |
 
@@ -383,8 +384,9 @@ proxy (e.g. oauth2-proxy), restrict `loadBalancerSourceRanges`, or disable logs 
 ```
 
 Nothing is merged automatically by these workflows; merging stays a pull request decision. To
-make passing checks a precondition, add the three Checks jobs as required status checks in a
-branch protection rule (or ruleset) for `main`. GitHub's own "auto-merge" option and the merge
+make passing checks a precondition, `hack/github-setup.sh` requires the check runs
+`checks / Generate, lint, test`, `checks / Fuzz` and `checks / Build image and e2e on kind` on
+`main`. GitHub's own "auto-merge" option and the merge
 queue (`merge_group` is already handled by `ci.yml`) work with this unchanged.
 
 **Versioning** (`hack/next-version.sh`, [semver](https://semver.org)):
@@ -434,16 +436,21 @@ version the image was built with.
   exact merge commit.)
 - The notes name the pull request's branch and link the pull request.
 
-**Repository settings this needs:**
-- *Settings → Actions → General → Workflow permissions:* "Read and write". GitHub Actions also
-  needs permission to create releases and push to GHCR.
-- *Branch protection or a ruleset on `main`:* require pull requests, and require the Checks
-  jobs to pass. Optionally enable "Allow auto-merge" so a PR merges itself once green.
-- Tags pushed with `GITHUB_TOKEN` don't trigger workflows, so *Tag release* calls the release
-  workflow directly rather than relying on the tag push.
-- *Tag release* uses `pull_request_target` so it can tag merges of PRs from forks too. It only
-  ever checks out the merge commit on `main` (already-merged code) and treats the head branch
-  name as data.
+**Repository settings:** run `hack/github-setup.sh` once, with `gh` authenticated as a repo
+admin. It is idempotent and sets:
+- default `GITHUB_TOKEN` permissions to read-only (every workflow job declares the permissions
+  it needs, e.g. `contents: write` to tag, `packages: write` to push images),
+- a ruleset on `main`: changes only through pull requests, the three Checks jobs must pass, no
+  force pushes or deletion,
+- "Allow auto-merge" (opt-in per pull request) and deleting head branches after merge.
+
+Rulesets need a public repository or a paid plan. Making the GHCR package public is a manual
+step in the package settings; the script prints the link.
+
+Tags pushed with `GITHUB_TOKEN` don't trigger workflows, so *Tag release* calls the release
+workflow directly. *Tag release* uses `pull_request_target` so it can tag merges of PRs from
+forks too; it only ever checks out the merge commit on `main` (already-merged code) and treats
+the head branch name as data.
 
 Dependabot keeps Go modules, actions and the base image current.
 
