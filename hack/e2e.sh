@@ -45,13 +45,14 @@ sys_match() {
 retry 30 sys_match || fail "namespace-filtered view podCount=$sys_pods, want $want_sys"
 pass "namespace filter: system view counts $sys_pods pods"
 
-# Event-driven update: create a pod in a watched namespace and expect the count to follow
-# well within the 1m refreshInterval of the 'system' view.
-before=$(kubectl get clusterview system -o jsonpath='{.status.podCount}')
+# Event-driven update: create a pod in a watched namespace and expect status to converge to the
+# live count (which now includes it) well within the 1m refreshInterval of the 'system' view.
+# Comparing against the live count, not "before + 1", keeps this robust to other pods (e.g. a
+# terminating replica from a rollout) coming and going at the same time.
+kubectl -n "$NS" delete pod e2e-probe --ignore-not-found --wait=true >/dev/null
 kubectl -n "$NS" run e2e-probe --image=registry.k8s.io/pause:3.10 --restart=Never \
   --overrides='{"spec":{"securityContext":{"runAsNonRoot":true,"runAsUser":65535,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"e2e-probe","image":"registry.k8s.io/pause:3.10","securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}}]}}' >/dev/null
-probe_counted() { [[ $(kubectl get clusterview system -o jsonpath='{.status.podCount}') == $((before + 1)) ]]; }
-retry 15 probe_counted || fail "status.podCount did not react to a new pod within 15s"
+retry 15 sys_match || fail "status.podCount=$sys_pods did not converge to $want_sys within 15s of a new pod"
 kubectl -n "$NS" delete pod e2e-probe --wait=false >/dev/null
 pass "status reacts to pod creation via watch (no resync wait)"
 

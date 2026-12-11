@@ -1,0 +1,389 @@
+# ClusterView
+
+A Kubernetes operator that watches Nodes and Pods, writes an aggregated summary into a
+`ClusterView` custom resource's status, and serves an HTTP API and web UI for exploring cluster
+state: nodes, conditions, capacity vs. allocatable vs. requested, pods per node, events and
+live pod logs.
+
+![ClusterView UI showing nodes, a selected node's conditions, resources, pods and events](docs/screenshot.png)
+
+- **Operator:** Go, controller-runtime, a cluster-scoped `ClusterView` CRD with a namespace
+  filter, a node selector and a refresh interval.
+- **API + UI:** JSON API and a plain HTML/JS UI embedded with `go:embed`. It has live updates
+  over SSE, click-through from node to pods, pod events and streaming pod logs.
+- **Deployment:** distroless image, Kustomize manifests, least-privilege RBAC that's
+  generated from code and asserted in e2e.
+- **Automation:** lint, unit, envtest and kind e2e tests in CI, plus signed multi-arch releases.
+
+---
+
+## Contents
+
+1. [Quick start (local kind cluster)](#quick-start-local-kind-cluster)
+2. [Deploy to an existing cluster](#deploy-to-an-existing-cluster)
+3. [Accessing the UI](#accessing-the-ui)
+4. [Local development](#local-development)
+5. [The ClusterView resource](#the-clusterview-resource)
+6. [HTTP API](#http-api)
+7. [Architecture](#architecture)
+8. [Design decisions and tradeoffs](#design-decisions-and-tradeoffs)
+9. [Testing, CI and releases](#testing-ci-and-releases)
+10. [Limitations and future work](#limitations-and-future-work)
+
+---
+
+## Quick start (local kind cluster)
+
+**Prerequisites:** Go ≥ 1.26, Docker, `make` (GNU make ≥ 3.81; the stock macOS `make` is fine).
+`kind`, `kubectl` (if not already installed), `controller-gen`, `setup-envtest` and
+`golangci-lint` are installed automatically into `./bin` on first use.
+
+```sh
+make e2e          # create a 3-node kind cluster, build + load the image, deploy, run the smoke test
+kubectl -n clusterview-system port-forward svc/clusterview 8080:80
+open http://localhost:8080
+```
+
+`make kind-deploy` does the same without the smoke test. `make kind-down` deletes the cluster.
+
+## Deploy to an existing cluster
+
+The operator image has to be in a registry the cluster can pull from.
+
+```sh
+export IMG=ghcr.io/<you>/clusterview:v0.1.0
+
+# Build for the cluster's architecture. Cloud nodes are usually amd64, while Apple Silicon
+# builds arm64 by default, so build both:
+docker buildx build --platform linux/amd64,linux/arm64 -t "$IMG" --push .
+
+# CRD, namespace, RBAC, Deployment, Service, then the sample ClusterViews (after the CRD is established)
+make deploy IMG="$IMG"
+
+kubectl get clusterviews
+# NAME      NODES   READY   PODS   RUNNING   PENDING   FAILED   LAST SYNC
+# cluster   3       3       14     14        0         0        7s
+# system    3       3       13     13        0         0        7s
+```
+
+`make deploy` only needs `kubectl` and a kubeconfig pointing at the target cluster. It renders
+`dist/install.yaml` (see `make manifests`), so you can also review or apply that file yourself:
+
+```sh
+make manifests IMG="$IMG"
+kubectl apply --server-side -f dist/install.yaml
+kubectl wait --for=condition=Established crd/clusterviews.clusterview.example.com
+kubectl apply -f deploy/samples/
+```
+
+**From a release:** each tagged release attaches an `install.yaml` that's pinned to the signed
+image digest, plus the samples:
+
+```sh
+kubectl apply --server-side -f https://github.com/<org>/clusterview/releases/download/v0.1.0/install.yaml
+kubectl apply -f https://github.com/<org>/clusterview/releases/download/v0.1.0/clusterview-samples.yaml
+```
+
+To remove everything: `make undeploy`.
+
+## Accessing the UI
+
+**Port-forward (recommended):**
+
+```sh
+kubectl -n clusterview-system port-forward svc/clusterview 8080:80
+# → http://localhost:8080
+```
+
+**Public LoadBalancer:**
+
+```sh
+kubectl apply -f deploy/optional/service-loadbalancer.yaml
+kubectl -n clusterview-system get svc clusterview-public -w   # wait for EXTERNAL-IP
+# → http://<EXTERNAL-IP>/
+```
+
+> ⚠️ The UI has no authentication and can show logs from any pod in the cluster. Before
+> exposing it publicly, set `loadBalancerSourceRanges` in that file, run the operator with
+> `--enable-pod-logs=false`, or both. See [Security](#security).
+
+**Using the UI:**
+- The **View** selector at the top applies a `ClusterView`'s filters to the whole page.
+- Click a node to see its conditions, resources, pods and events.
+- Click a pod to see its containers and events, and to stream its logs (with follow,
+  previous-container and tail options).
+- The page updates live. The indicator at the top right shows the SSE connection state.
+- URLs are deep-linkable, e.g. `/#view=system&node=worker-1`.
+
+## Local development
+
+| Command | What it does |
+|---|---|
+| `make dev` | **No cluster needed.** Starts a real kube-apiserver + etcd (envtest), seeds fake nodes, pods and events that keep changing (a crash-looping pod, a flapping node), and runs the operator against it. UI at http://localhost:8080. Pod logs don't work in this mode because there's no kubelet. |
+| `make run` | Runs the operator locally against your current kubeconfig (installs the CRD first). |
+| `make unit` | Fast unit tests, no extra binaries needed. |
+| `make test` | All tests, including the envtest controller suite (downloads envtest binaries), with coverage. |
+| `make lint` | golangci-lint (incl. gofmt/goimports), actionlint, esbuild JS syntax check, kubeconform, dependency license check. |
+| `make generate` | Regenerates deepcopy code, the CRD and the ClusterRole from Go markers. |
+| `make verify` | Everything CI's verify job runs: generated-file drift, lint, all tests. |
+| `make hooks` | Installs a pre-commit hook (generated-file drift + lint + unit tests). |
+| `make help` | Lists all targets. |
+
+**Project layout**
+
+```
+api/v1alpha1/          ClusterView types (+kubebuilder markers → CRD)
+cmd/                   main: manager, controller, API server wiring
+internal/cluster/      pure aggregation of Nodes/Pods → summaries (shared by controller and API)
+internal/controller/   ClusterView reconciler (+ fake-client and envtest tests)
+internal/server/       HTTP API, SSE hub, pod logs/events
+web/static/            UI (HTML/CSS/JS, embedded into the binary)
+deploy/                CRD, RBAC, Deployment, Service, samples, optional LoadBalancer
+hack/                  kind config, e2e smoke test, no-cluster dev environment, git hooks
+.github/workflows/     CI and release pipelines
+```
+
+## The ClusterView resource
+
+```yaml
+apiVersion: clusterview.example.com/v1alpha1
+kind: ClusterView
+metadata:
+  name: team-a
+spec:
+  namespaces: [team-a, team-a-jobs]   # optional; empty = all namespaces
+  nodeSelector:                       # optional; standard label selector
+    matchLabels: { pool: general }
+  refreshInterval: 30s                # optional; default 30s, minimum 5s (CEL-validated)
+status:
+  observedGeneration: 1
+  lastSyncTime: "2026-12-11T19:04:24Z"
+  nodeCount: 3
+  readyNodes: 3
+  notReadyNodes: 0
+  podCount: 12
+  unscheduledPods: 0
+  podPhases: { pending: 0, running: 11, succeeded: 1, failed: 0, unknown: 0 }
+  nodes:
+    - { name: worker-1, ready: true, podCount: 5 }
+    - { name: worker-2, ready: true, podCount: 7 }
+  conditions:
+    - type: Ready
+      status: "True"
+      reason: Aggregated
+      message: Observing 3 nodes and 12 pods
+```
+
+The resource is cluster-scoped (short name `cv`). An invalid node selector sets
+`Ready=False, reason=InvalidSpec` instead of hot-looping.
+
+## HTTP API
+
+All endpoints are `GET` and return JSON unless noted. `?view=<ClusterView>` applies that view's
+namespace and node filters.
+
+| Endpoint | Returns |
+|---|---|
+| `/api/cluster[?view=]` | Summary (node readiness, pod phases, cluster capacity / allocatable / requested) and the list of nodes with status, conditions, roles, resources and pod counts |
+| `/api/nodes/{name}[?view=]` | One node plus its pods (phase, ready count, restarts, reason, containers) |
+| `/api/nodes/{name}/events` | Events whose involved object is that node, newest first |
+| `/api/namespaces/{ns}/pods/{name}/events` | Events for a pod |
+| `/api/namespaces/{ns}/pods/{name}/logs` | `text/plain` logs. Query: `container`, `tailLines` (default 500, max 5000), `previous`, `follow`, `timestamps` |
+| `/api/views` | All ClusterViews with spec and status |
+| `/api/stream` | Server-Sent Events. Sends `change` when nodes, pods or views change (at most once per second) |
+
+Errors are `{"error": "..."}`, and Kubernetes errors map to matching HTTP codes (e.g. 404 for
+an unknown node). Health probes are served on `:8081` (`/healthz`, `/readyz`) and Prometheus
+metrics on `:8082/metrics`.
+
+```sh
+curl -s localhost:8080/api/cluster | jq .summary
+curl -s localhost:8080/api/nodes/worker-1 | jq '.pods[] | {namespace, name, phase, restarts}'
+curl -sN "localhost:8080/api/namespaces/default/pods/web-0/logs?follow=true"
+```
+
+## Architecture
+
+```
+                   ┌──────────────────────── clusterview pod ───────────────────────────┐
+                   │                                                                    │
+ kube-apiserver ◀──┤ list/watch   ┌──────────────────────┐                              │
+   Nodes, Pods,    ├─────────────▶│ shared informer cache│  (managedFields stripped,    │
+   ClusterViews    │              │  + Pod index on      │   Pod index spec.nodeName)   │
+                   │              │    spec.nodeName     │                              │
+                   │              └───┬──────────────┬───┘                              │
+                   │      map funcs + │              │ reads (in-memory)                │
+                   │      predicates  ▼              ▼                                  │
+                   │   ┌──────────────────┐    ┌──────────────────────────┐             │
+                   │   │ ClusterView      │    │ HTTP server (:8080)      │◀── browser  │
+                   │   │ reconciler       │    │  /api/*  JSON            │    (UI, SSE)│
+                   │   │ (leader only)    │    │  /api/stream  SSE ◀─ hub │             │
+                   │   └────────┬─────────┘    │  / embedded UI           │             │
+                   │            │              └───┬──────────────┬───────┘             │
+                   │            │ status update    │ events: list │ pods/log: get       │
+ kube-apiserver ◀──┼────────────┴──────────────────┴──────────────┘ (on demand, direct) │
+                   └────────────────────────────────────────────────────────────────────┘
+                            internal/cluster: pure Build(nodes, pods, filter) → summary,
+                            shared by the reconciler and the API
+```
+
+- **One binary, one cache.** The controller-runtime manager owns a single informer cache for
+  Nodes, Pods and ClusterViews. The reconciler and the HTTP API both read from it, so serving
+  the API costs no extra API-server load.
+- **Reconciler.** `For(ClusterView)`, plus `Watches(Node)` and `Watches(Pod)` through
+  `EnqueueRequestsFromMapFunc`. Pod events only enqueue the views whose namespace filter
+  matches. Every reconcile recomputes the whole summary from the cache (level-triggered), so
+  it doesn't matter which event, or how many coalesced events, triggered it.
+- **Aggregation** is a pure function in `internal/cluster` (`Build(nodes, pods, filter)`).
+  It's unit-tested without a cluster and shared by the controller and the API, so the CR
+  status and the UI can't disagree.
+- **HTTP server** is a `manager.Runnable` with `NeedLeaderElection() == false`, so every
+  replica serves the API from its own cache while only the leader reconciles.
+- **Live updates.** Informer event handlers signal a hub, which tells SSE clients that
+  something changed (coalesced to at most once per second). Clients then re-fetch the view
+  they're showing.
+
+## Design decisions and tradeoffs
+
+**`refreshInterval` is a heartbeat, not a poll.** Status updates are event-driven: a Node or
+Pod change reconciles the affected views within milliseconds (e2e asserts this against a view
+with a 1-minute interval). `refreshInterval` is `RequeueAfter`, a periodic resync that also
+refreshes `lastSyncTime`. Status is only written when its content changes or the interval has
+elapsed, so API-server writes scale with real changes, not with pod churn.
+*Tradeoff:* `lastSyncTime` means "last write", not "last time we looked". I chose that to avoid
+writing identical status every few seconds in a busy cluster.
+
+**Predicates cut most of the event volume.** Pod updates only trigger reconciles when `phase`
+or `nodeName` changes. Node updates only trigger when readiness or labels change. Kubelet
+heartbeats and restart-count bumps can't change the CR summary, so they're dropped. The
+workqueue further dedups bursts per view. The UI still shows restart counts because it reads
+the cache directly and uses its own (unfiltered) change signal.
+
+**Status writes use `Update`, not a merge patch.** My first version used a JSON merge patch.
+The envtest suite caught that a merge patch sends only *changed* fields, so a first write
+containing zero-valued counters was rejected by the CRD schema. That's a bug the fake client
+didn't reproduce. `Status().Update` sends the full status and carries `resourceVersion`, so a
+write based on a stale cached object fails with a Conflict, which is requeued after one
+second rather than reported as an error. Conflicts are rare because this controller is the
+only status writer.
+
+**Status is bounded.** It holds per-node summaries (name, ready, pod count) but never pod
+lists, which would grow with the cluster toward etcd's ~1.5 MiB object limit. Per-pod detail
+lives in the API.
+
+**Cluster-scoped CRD.** A ClusterView describes nodes, which are cluster-scoped, and pods
+across namespaces, so it can't meaningfully live in one namespace. It also keeps RBAC simple:
+one ClusterRole.
+
+**Caching choices.**
+- Pods are cached cluster-wide, because a node's "requested" figure needs every pod on that
+  node regardless of a view's namespace filter. That's the dominant memory cost, roughly a few
+  KiB per pod, so on the order of 100 MiB at 30k pods. `TransformStripManagedFields` removes
+  the largest unused part of each object.
+- A field index on `spec.nodeName` makes "pods on this node" an indexed lookup instead of a
+  full scan.
+- **Events are deliberately not cached.** They're high-volume and only needed when someone
+  opens a node or pod, so they're fetched on demand with a field selector (`list` only, no
+  `watch`).
+- Pod logs go through a client-go clientset (`pods/log` is a subresource stream the cached
+  client can't serve). They're streamed through with a byte cap, and `follow` flushes chunk by
+  chunk.
+
+**Least-privilege RBAC.** The ClusterRole is generated from `+kubebuilder:rbac` markers next to
+the code that needs each permission, and `hack/e2e.sh` asserts both what the service account
+can and can't do with `kubectl auth can-i`.
+
+| Permission | Why |
+|---|---|
+| `nodes`, `pods`: list, watch | Informer cache. No `get`: cached reads never hit the API |
+| `clusterviews`: list, watch | Informer cache for the reconciler and `?view=` |
+| `clusterviews/status`: update | Writing status. No write access to spec |
+| `pods/log`: get | Log viewer (can be disabled with `--enable-pod-logs=false`) |
+| `events`: list | Node/pod events on demand. No watch, no create |
+| `leases` (own namespace): get, create, update | Leader election |
+| `events` (own namespace): create, patch | Leader-election events |
+
+Secrets, ConfigMaps, and any write to workloads or to ClusterView spec are denied (asserted in
+e2e).
+
+**Single process vs. separate API deployment.** Running the API in the operator process halves
+the number of caches and watches, and gives one thing to deploy and secure. A separate
+read-only API deployment would allow independent scaling and a smaller blast radius for a
+public endpoint. That's worth doing if the UI is exposed widely, but it was unnecessary
+complexity here.
+
+**SSE sends invalidations, not data.** The server says "something changed" and clients
+re-fetch whatever view and node they're showing. This keeps the hub filter-agnostic and
+stateless. The cost is one extra request per update per client, which is acceptable with
+coalescing to at most once per second. WebSockets would add complexity with no benefit,
+because traffic is one-way. If a proxy blocks SSE, the UI falls back to polling every 15
+seconds.
+
+**Vanilla JS UI, no build step.** It's about 500 lines of plain JS, so there's no Node
+toolchain in the build, image or CI (its syntax is still linted, with esbuild via `go run`).
+API data is only ever inserted with `textContent`, never `innerHTML`.
+
+**"Requested" is an approximation** of scheduler accounting:
+`max(sum(containers), max(initContainers)) + overhead`, excluding Succeeded/Failed pods. It
+ignores sidecar (restartable init) containers. Actual *usage* would need metrics-server, which
+isn't guaranteed to be installed. I chose requests vs. allocatable because that's what decides
+whether a pod can be scheduled.
+
+**Hardened runtime.** The image is distroless, static, nonroot (UID 65532) and about 50 MB.
+It runs with a read-only root filesystem, all capabilities dropped and the RuntimeDefault
+seccomp profile, in a namespace that enforces Pod Security `restricted`. Readiness waits for
+the informer cache to sync, so a new replica never serves an empty cluster. The leader lease
+is released on shutdown for fast handover during rollouts.
+
+### Security
+
+The UI and API are **unauthenticated**, read-only views of cluster state, including pod logs
+from every namespace. That's appropriate behind `kubectl port-forward`, which uses your own
+kube credentials, and that's the default. For shared access, put it behind an authenticating
+proxy (e.g. oauth2-proxy), restrict `loadBalancerSourceRanges`, or disable logs with
+`--enable-pod-logs=false` (then `pods/log` can also be dropped from the ClusterRole).
+
+## Testing, CI and releases
+
+| Layer | What it covers | Where |
+|---|---|---|
+| Unit | Aggregation: readiness, phases, filters, requests (init containers and overhead), pod conversion | `internal/cluster` |
+| Fake client | HTTP handlers (status codes, filtering, events sorting, logs, SSE); reconciler status-write policy (no-op skips, heartbeat, invalid spec) with an injectable clock | `internal/server`, `internal/controller` |
+| envtest | Real API server: watches drive updates (refreshInterval 1h, so the resync can't explain them), node readiness flips, pod deletion, namespace/selector views, CRD CEL validation and defaulting | `internal/controller/envtest_test.go` |
+| e2e (kind) | Image builds and deploys; status matches `kubectl`; reaction to a new pod via watch; RBAC allow/deny matrix; every API endpoint including logs and SSE; UI served | `hack/e2e.sh` |
+
+**CI** (`.github/workflows/ci.yml`, on every PR and push to main):
+1. *verify:* generated code/CRD/RBAC are in sync with the code, lint (Go, JS, workflows,
+   manifests, licenses), then unit + envtest tests with a coverage summary.
+2. *e2e:* builds the image with layer caching, server-side dry-runs the manifests against a
+   real 3-node kind cluster, deploys and runs `hack/e2e.sh`, and dumps diagnostics on failure.
+
+**Releases** (`.github/workflows/release.yml`): pushing a `v*` tag re-runs `make verify`, then
+builds `linux/amd64` + `linux/arm64` images (cross-compiled, not emulated) to GHCR with SBOM
+and provenance attestations. It signs them keylessly with cosign, then publishes a GitHub
+release with a digest-pinned `install.yaml`. Pushes to main publish an `edge` image. Dependabot
+keeps Go modules, actions and the base image current.
+
+**Licensing:** the project is MIT. `make lint-licenses` (part of `make lint`, so it runs in CI
+and the pre-commit hook) fails the build if any dependency compiled into the binary has a
+forbidden, restricted, reciprocal or unknown license. Today every dependency is Apache-2.0,
+BSD or MIT/ISC. The image ships all third-party license texts under `/licenses`.
+
+## Limitations and future work
+
+- **Authentication:** none built in (see [Security](#security)). Next step would be an
+  oauth2-proxy sidecar, or SubjectAccessReview checks so users only see logs they could read
+  with `kubectl`.
+- **Very large clusters:** `/api/cluster` returns all nodes in one response, and the
+  cluster-wide pod cache grows with pod count. For thousands of nodes I'd add pagination and
+  consider a metadata-only or namespace-scoped cache per view.
+- **Real usage:** integrate metrics-server (when present) to show usage next to requests.
+- **Packaging:** Kustomize plus a single rendered `install.yaml` covers the requirement with no
+  extra tooling. A Helm chart would be the next step for configurable installs (image, service
+  type, flags).
+- **Node events in the UI** refresh when you reselect a node rather than live. Pod/node state
+  itself is live.
+
+## License
+
+[MIT](LICENSE). Third-party licenses are included in the container image under `/licenses`.

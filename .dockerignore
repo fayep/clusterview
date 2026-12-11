@@ -7,3 +7,4 @@
 !web/
 **/*_test.go
 internal/cluster/clustertest/
+!LICENSE

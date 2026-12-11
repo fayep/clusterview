@@ -3,7 +3,7 @@
 "use strict";
 
 const PHASES = ["Running", "Pending", "Succeeded", "Failed", "Unknown"];
-const state = { view: "", node: "", pod: null, snapshot: null, views: [], detail: null, podFilter: "" };
+const state = { view: "", node: "", pod: null, snapshot: null, views: [], detail: null, events: null, podFilter: "" };
 
 // ---------- tiny DOM helpers (textContent only, so API data is never parsed as HTML) ----------
 
@@ -255,7 +255,7 @@ function renderNodeDetail(events) {
     h("div", { class: "toolbar" },
       h("input", {
         type: "search", placeholder: "Filter pods…", value: state.podFilter, "aria-label": "Filter pods",
-        oninput: (e) => { state.podFilter = e.target.value; renderNodeDetail(lastNodeEvents); restoreFocus("#pod-filter"); }, id: "pod-filter",
+        oninput: (e) => { state.podFilter = e.target.value; renderNodeDetail(state.events?.items); restoreFocus("#pod-filter"); }, id: "pod-filter",
       })),
     h("div", { class: "table-wrap" },
       h("table", { class: "table clickable" },
@@ -354,8 +354,6 @@ $("#pod-dialog").addEventListener("close", () => { if (logAbort) logAbort.abort(
 
 // ---------- data loading ----------
 
-let lastNodeEvents = null;
-
 async function refresh() {
   try {
     const [views, snapshot] = await Promise.all([api("/api/views"), api(`/api/cluster${viewQS()}`)]);
@@ -371,17 +369,25 @@ async function refresh() {
   }
 }
 
+// Node detail and node events load together; events are cached per node so a live refresh
+// (which re-fetches only the pod list) never blanks them.
+let nodeSeq = 0;
 async function loadNode(withEvents) {
   if (!state.node) { state.detail = null; renderNodeDetail(null); return; }
+  const node = state.node;
+  const seq = ++nodeSeq;
   try {
-    state.detail = await api(`/api/nodes/${encodeURIComponent(state.node)}${viewQS()}`);
-    if (withEvents) {
-      lastNodeEvents = null;
-      renderNodeDetail(null);
-      lastNodeEvents = await api(`/api/nodes/${encodeURIComponent(state.node)}/events`).catch(() => []);
-    }
-    renderNodeDetail(lastNodeEvents);
+    const needEvents = withEvents || state.events?.node !== node;
+    const [detail, events] = await Promise.all([
+      api(`/api/nodes/${encodeURIComponent(node)}${viewQS()}`),
+      needEvents ? api(`/api/nodes/${encodeURIComponent(node)}/events`).catch(() => []) : Promise.resolve(state.events.items),
+    ]);
+    if (seq !== nodeSeq || node !== state.node) return; // a newer load superseded this one
+    state.detail = detail;
+    state.events = { node, items: events };
+    renderNodeDetail(events);
   } catch (err) {
+    if (seq !== nodeSeq) return;
     // e.g. the node was deleted or is outside the selected view.
     state.node = "";
     state.detail = null;
@@ -424,8 +430,8 @@ function connectLive() {
 // Safety net if SSE is blocked by a proxy: refresh periodically anyway.
 setInterval(() => { if ($("#live").className !== "live on") refresh(); }, 15000);
 
-window.addEventListener("hashchange", () => { readHash(); refresh().then(() => loadNode(true)); });
+window.addEventListener("hashchange", () => { readHash(); refresh(); });
 
 readHash();
-refresh().then(() => loadNode(true));
+refresh();
 connectLive();

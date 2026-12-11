@@ -18,6 +18,7 @@ KUSTOMIZE_VERSION ?= v5.7.1
 KUBECONFORM_VERSION ?= v0.7.0
 ESBUILD_VERSION ?= v0.28.2
 KIND_VERSION ?= v0.33.0
+GO_LICENSES_VERSION ?= v2.0.1
 KUBECTL_VERSION ?= v1.37.4
 
 .DEFAULT_GOAL := help
@@ -34,10 +35,18 @@ generate: $(CONTROLLER_GEN) ## Generate deepcopy code, CRD and ClusterRole from 
 	$(CONTROLLER_GEN) rbac:roleName=clusterview-manager paths=./internal/... output:rbac:artifacts:config=deploy/rbac
 
 .PHONY: lint
-lint: $(GOLANGCI_LINT) lint-manifests ## Lint Go (incl. gofmt/goimports), JS, workflows and manifests
+lint: $(GOLANGCI_LINT) lint-manifests lint-licenses ## Lint Go (incl. gofmt/goimports), JS, workflows and manifests
 	$(GOLANGCI_LINT) run ./...
 	go run github.com/rhysd/actionlint/cmd/actionlint@$(ACTIONLINT_VERSION)
 	go run github.com/evanw/esbuild/cmd/esbuild@$(ESBUILD_VERSION) web/static/app.js --log-level=warning --log-override:empty-glob=silent > /dev/null
+
+.PHONY: lint-licenses
+lint-licenses: ## Fail if any dependency compiled into the binary has a non-permissive or unknown license
+	@mkdir -p dist
+	@go run github.com/google/go-licenses/v2@$(GO_LICENSES_VERSION) check ./cmd \
+		--disallowed_types=forbidden,restricted,reciprocal,unknown 2>dist/licenses.log \
+		&& echo "licenses: ok (all dependencies permissive)" \
+		|| { grep -v '^W' dist/licenses.log; exit 1; }
 
 .PHONY: lint-manifests
 lint-manifests: ## Render the kustomization and schema-validate all manifests
@@ -100,9 +109,9 @@ manifests: ## Render a single install manifest for $(IMG) into dist/install.yaml
 	@echo "wrote dist/install.yaml (image $(IMG))"
 
 .PHONY: deploy undeploy
+# ClusterViews (samples) can only be created once the CRD is established, hence the wait.
 deploy: manifests ## Deploy CRD, RBAC, operator and sample ClusterViews using $(IMG)
 	$(KUBECTL) apply --server-side -f dist/install.yaml
-	# ClusterViews can only be created once the CRD is established.
 	$(KUBECTL) wait --for=condition=Established crd/clusterviews.clusterview.example.com --timeout=60s
 	$(KUBECTL) apply -f deploy/samples
 	$(KUBECTL) -n $(NAMESPACE) rollout status deploy/clusterview --timeout=180s
@@ -115,10 +124,10 @@ kind-up: $(KIND) $(LOCALBIN)/kubectl ## Create a local 3-node kind cluster
 	$(KIND) get clusters | grep -qx $(KIND_CLUSTER) || $(KIND) create cluster --name $(KIND_CLUSTER) --config hack/kind.yaml --wait 120s
 kind-down: ## Delete the kind cluster
 	$(KIND) delete cluster --name $(KIND_CLUSTER)
+# kind doesn't re-pull a re-loaded tag, so restart the deployment to pick up a rebuilt image.
 kind-deploy: kind-up docker-build ## Build image, load it into kind, deploy
 	$(KIND) load docker-image $(IMG) --name $(KIND_CLUSTER)
 	$(MAKE) deploy IMG=$(IMG)
-	# kind loads images without re-pulling; restart so a rebuilt :dev image is picked up.
 	$(KUBECTL) -n $(NAMESPACE) rollout restart deploy/clusterview
 	$(KUBECTL) -n $(NAMESPACE) rollout status deploy/clusterview --timeout=180s
 e2e: kind-deploy ## Deploy to kind and run the end-to-end smoke test
