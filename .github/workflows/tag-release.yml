@@ -23,8 +23,8 @@ permissions:
 jobs:
   tag:
     runs-on: ubuntu-latest
-    # Serialize tagging (job-level, so it also applies when called as a reusable workflow):
-    # two runs must never compute the same next version. A duplicate tag push would fail anyway.
+    # Serialized, because concurrent runs would compute the same next version. Must stay
+    # job-level: workflow-level concurrency doesn't apply when called as a reusable workflow.
     concurrency:
       group: tag-release
       cancel-in-progress: false

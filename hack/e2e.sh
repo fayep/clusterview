@@ -46,15 +46,13 @@ retry 30 sys_match || fail "namespace-filtered view podCount=$sys_pods, want $wa
 pass "namespace filter: system view counts $sys_pods pods"
 
 # Event-driven update: create a pod in a watched namespace and expect status to converge to the
-# live count (which now includes it) well within the 1m refreshInterval of the 'system' view.
-# Comparing against the live count, not "before + 1", keeps this robust to other pods (e.g. a
-# terminating replica from a rollout) coming and going at the same time.
+# live pod count (other pods, e.g. a terminating replica, may change it concurrently) well
+# within the 1m refreshInterval of the 'system' view.
 #
-# About the 15s limit: convergence time varies a lot with workload (API-server latency, watch
-# delivery, workqueue depth, other churn in the namespace). 15s is a margin chosen to tolerate
-# normal variance on a small kind cluster in CI while staying clearly below the 60s resync, so
-# a pass still means the watch path worked. It is not a bound that holds for every cluster or
-# load; if it flakes on a busy runner, investigate before raising it.
+# The 15s limit allows for normal variance on a small kind cluster in CI; it is not a latency
+# bound, since convergence time varies with workload (API-server latency, watch delivery,
+# workqueue depth, other churn). It must stay well below the 60s resync, or a pass no longer
+# shows that the watch path worked. Investigate a flake before raising it.
 kubectl -n "$NS" delete pod e2e-probe --ignore-not-found --wait=true >/dev/null
 kubectl -n "$NS" run e2e-probe --image=registry.k8s.io/pause:3.10 --restart=Never \
   --overrides='{"spec":{"securityContext":{"runAsNonRoot":true,"runAsUser":65535,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"e2e-probe","image":"registry.k8s.io/pause:3.10","securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}}]}}' >/dev/null

@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
 
-# Build on the native platform and cross-compile, which is much faster than emulating the
-# target architecture under QEMU for multi-arch builds.
+# The build stage runs on the build platform and cross-compiles for TARGETOS/TARGETARCH. No
+# stage may RUN a target-architecture binary: multi-arch builds have no emulation.
 FROM --platform=$BUILDPLATFORM golang:1.26 AS build
 ARG TARGETOS TARGETARCH
 ARG VERSION=dev
@@ -12,8 +12,8 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod go mod download
 
-# Third-party license texts, shipped in the image as Apache-2.0/BSD require for redistribution.
-# Runs for the build platform; the dependency set is identical across linux architectures.
+# Third-party license texts are copied to /licenses. go-licenses runs for the build platform,
+# which assumes the dependency set doesn't differ between linux architectures.
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
     go install github.com/google/go-licenses/v2@v2.0.1
 

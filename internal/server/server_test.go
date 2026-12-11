@@ -26,7 +26,7 @@ import (
 	"github.com/example/clusterview/internal/version"
 )
 
-func newTestServer(t *testing.T, objs ...client.Object) http.Handler {
+func newTestServer(t testing.TB, objs ...client.Object) http.Handler {
 	t.Helper()
 	scheme := runtime.NewScheme()
 	if err := clientgoscheme.AddToScheme(scheme); err != nil {
@@ -242,4 +242,15 @@ func TestStream(t *testing.T) {
 	readUntil("event: hello")
 	s.hub.Notify()
 	readUntil("event: change")
+}
+
+func TestNoErrorWrittenAfterRequestContextDone(t *testing.T) {
+	h := newTestServer(t, fixtures()...)
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/namespaces/default/pods/web/logs", http.NoBody))
+	if rec.Code >= 500 || strings.Contains(rec.Body.String(), "internal error") {
+		t.Errorf("expired request got %d %q", rec.Code, rec.Body)
+	}
 }

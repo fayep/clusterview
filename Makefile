@@ -94,6 +94,17 @@ test: $(SETUP_ENVTEST) test-scripts ## All tests incl. envtest controller tests 
 	KUBEBUILDER_ASSETS="$$($(SETUP_ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" REQUIRE_ENVTEST=1 \
 		go test ./... -race -count=1 -coverprofile=cover.out
 
+FUZZTIME ?= 30s
+FUZZ_TARGETS := ./internal/cluster:FuzzBuild ./internal/server:FuzzHandler
+
+.PHONY: fuzz
+fuzz: ## Run each fuzz target for FUZZTIME (default 30s); failing inputs are saved under testdata/fuzz/
+	@set -e; for t in $(FUZZ_TARGETS); do \
+		pkg=$${t%%:*}; name=$${t##*:}; \
+		echo "fuzz $$name ($$pkg) for $(FUZZTIME)"; \
+		go test $$pkg -run '^$$' -fuzz "^$$name$$" -fuzztime $(FUZZTIME); \
+	done
+
 .PHONY: verify-generated
 verify-generated: generate ## Fail if generated code/manifests are out of date
 	@git diff --exit-code -- $(GENERATED) || { echo "Generated files are stale: run 'make generate' and commit."; exit 1; }
@@ -141,7 +152,7 @@ manifests: ## Render a single install manifest for $(IMG) / $(VERSION) into dist
 	@echo "wrote dist/install.yaml (image $(IMG))"
 
 .PHONY: deploy undeploy
-# ClusterViews (samples) can only be created once the CRD is established, hence the wait.
+# ClusterViews (samples) can only be created after the CRD is Established.
 deploy: manifests ## Deploy CRD, RBAC, operator and sample ClusterViews using $(IMG)
 	$(KUBECTL) apply --server-side -f dist/install.yaml
 	$(KUBECTL) wait --for=condition=Established crd/clusterviews.clusterview.example.com --timeout=60s

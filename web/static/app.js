@@ -5,7 +5,7 @@
 const PHASES = ["Running", "Pending", "Succeeded", "Failed", "Unknown"];
 const state = { view: "", node: "", pod: null, snapshot: null, views: [], detail: null, events: null, podFilter: "" };
 
-// ---------- tiny DOM helpers (textContent only, so API data is never parsed as HTML) ----------
+// ---------- tiny DOM helpers: text goes in via textContent; API data must never be parsed as HTML ----------
 
 function h(tag, attrs, ...children) {
   const el = document.createElement(tag);
@@ -421,13 +421,13 @@ function connectLive() {
   const es = new EventSource("/api/stream");
   es.addEventListener("hello", () => { live.className = "live on"; text.textContent = "live"; });
   es.addEventListener("change", () => {
-    // The server already coalesces; a small client debounce avoids overlapping fetches.
+    // Debounced: a burst of change events results in one refresh.
     clearTimeout(pending);
     pending = setTimeout(refresh, 150);
   });
   es.onerror = () => { live.className = "live off"; text.textContent = "reconnecting…"; };
 }
-// Safety net if SSE is blocked by a proxy: refresh periodically anyway.
+// Polls every 15s while the SSE connection is not open.
 setInterval(() => { if ($("#live").className !== "live on") refresh(); }, 15000);
 
 window.addEventListener("hashchange", () => { readHash(); refresh(); });

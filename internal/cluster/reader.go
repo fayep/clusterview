@@ -36,9 +36,8 @@ func (r *Reader) now() time.Time {
 	return time.Now()
 }
 
-// Snapshot lists all nodes and pods and aggregates them. Pods are listed cluster-wide (rather
-// than per namespace) because node requests must include every pod; the namespace filter is
-// applied during aggregation. With a cache-backed client this is an in-memory operation.
+// Snapshot lists all nodes and pods and aggregates them. Node requests include pods from every
+// namespace; the filter's namespaces only limit pod counts and phases.
 func (r *Reader) Snapshot(ctx context.Context, f Filter) (Snapshot, error) {
 	var nodes corev1.NodeList
 	if err := r.Client.List(ctx, &nodes); err != nil {

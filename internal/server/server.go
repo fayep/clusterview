@@ -48,11 +48,10 @@ type Options struct {
 	Cache cache.Cache
 	// Client reads Nodes, Pods and ClusterViews, normally from the shared informer cache.
 	Client client.Reader
-	// APIReader reads directly from the API server. Used for Events, which we deliberately do
-	// not cache (high volume, only needed on demand).
+	// APIReader reads directly from the API server. Used for Events, which are not in the
+	// cache: every events request is a live List call.
 	APIReader client.Reader
-	// Clientset is used for the pods/log subresource, which controller-runtime doesn't expose.
-	// Nil disables the logs endpoint.
+	// Clientset streams the pods/log subresource. Nil disables the logs endpoint.
 	Clientset kubernetes.Interface
 	// Static is the UI file system served at /.
 	Static fs.FS
@@ -61,8 +60,8 @@ type Options struct {
 	Log                logr.Logger
 }
 
-// Server is a manager.Runnable that serves the API. It doesn't need leader election, so every
-// replica serves traffic from its own cache.
+// Server is a manager.Runnable that serves the API. It is not leader-elected: it runs on every
+// replica and serves from that replica's cache.
 type Server struct {
 	opts   Options
 	reader *cluster.Reader
@@ -106,7 +105,7 @@ func (s *Server) Start(ctx context.Context) error {
 		Addr:              s.opts.Addr,
 		Handler:           s.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
-		// No WriteTimeout: SSE and log-follow responses are long-lived by design.
+		// WriteTimeout must stay unset: SSE and followed logs are unbounded responses.
 		BaseContext: func(net.Listener) context.Context { return ctx },
 	}
 	errCh := make(chan error, 1)
@@ -404,8 +403,13 @@ func validName(w http.ResponseWriter, name string) bool {
 	return true
 }
 
-// writeErr maps Kubernetes API errors to HTTP status codes and hides other internals.
+// writeErr maps Kubernetes API errors to their HTTP status codes and any other error to a
+// generic 500. It writes nothing if the request's context is already done (client gone or
+// request deadline passed), whatever err is.
 func (s *Server) writeErr(w http.ResponseWriter, r *http.Request, err error) {
+	if r.Context().Err() != nil {
+		return
+	}
 	var status apierrors.APIStatus
 	if errors.As(err, &status) {
 		code := int(status.Status().Code)
@@ -416,9 +420,6 @@ func (s *Server) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 			writeJSONError(w, code, status.Status().Message)
 			return
 		}
-	}
-	if errors.Is(err, context.Canceled) {
-		return // client went away
 	}
 	s.opts.Log.Error(err, "request failed", "path", r.URL.Path)
 	writeJSONError(w, http.StatusInternalServerError, "internal error")

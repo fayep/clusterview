@@ -1,0 +1,3 @@
+go test fuzz v1
+string("namespaces/0/pods/0/logs")
+string("4")

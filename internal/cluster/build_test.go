@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"gopkg.in/inf.v0"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -172,5 +173,95 @@ func TestPodRequestsInitContainers(t *testing.T) {
 	p.Spec.Overhead = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("50m")}
 	if got := podRequests(&p).CPUMilli; got != 1050 {
 		t.Errorf("requests = %dm, want 1050m (max(init, sum) + overhead)", got)
+	}
+}
+
+func TestQuantityCaps(t *testing.T) {
+	for _, tc := range []struct {
+		cpu  string
+		want int64
+	}{
+		{"250m", 250},
+		{"65535", 65_535_000},
+		{"65536", MaxCPUMilli},
+		{"9e15", MaxCPUMilli},
+		{"9223372036854775807", MaxCPUMilli}, // Quantity.MilliValue alone wraps to -1000
+		{"1e18", MaxCPUMilli},                // Quantity.MilliValue alone returns 0
+		{"10E", MaxCPUMilli},
+		{"1e40", MaxCPUMilli}, // exponent above maxDecimalExponent
+		{"1n", 1},             // rounds up, like the scheduler
+		{"0", 0},
+		{"-5", 0},
+	} {
+		p := pod("a", "p", "n", corev1.PodRunning, tc.cpu)
+		if got := podRequests(&p).CPUMilli; got != tc.want {
+			t.Errorf("cpu %s: requested = %d, want %d", tc.cpu, got, tc.want)
+		}
+	}
+
+	mem := func(s string) int64 {
+		return fromResourceList(corev1.ResourceList{corev1.ResourceMemory: resource.MustParse(s)}).MemoryBytes
+	}
+	if got := mem("48Ti"); got != 48<<40 {
+		t.Errorf("48Ti = %d", got)
+	}
+	if got := mem("2Pi"); got != MaxMemoryBytes {
+		t.Errorf("2Pi = %d, want cap %d", got, MaxMemoryBytes)
+	}
+	if got := fromResourceList(corev1.ResourceList{corev1.ResourcePods: resource.MustParse("1e9")}).Pods; got != MaxPods {
+		t.Errorf("pods 1e9 = %d, want cap %d", got, MaxPods)
+	}
+}
+
+// Sums of capped values can still exceed int64 (e.g. 300k containers each requesting 1 PiB)
+// and must saturate rather than wrap.
+func TestResourcesAddSaturates(t *testing.T) {
+	const maxI64 = int64(^uint64(0) >> 1)
+	r := Resources{MemoryBytes: maxI64 - 1}.add(Resources{MemoryBytes: MaxMemoryBytes})
+	if r.MemoryBytes != maxI64 {
+		t.Errorf("sum = %d, want %d", r.MemoryBytes, maxI64)
+	}
+}
+
+func TestConvertPodSaturatesRestarts(t *testing.T) {
+	p := corev1.Pod{
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "a"}, {Name: "b"}}},
+		Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{
+			{Name: "a", RestartCount: 2147483647}, {Name: "b", RestartCount: 5},
+		}},
+	}
+	if got := ConvertPod(&p).Restarts; got != 2147483647 {
+		t.Errorf("restarts = %d, want saturation at MaxInt32", got)
+	}
+}
+
+// Quantities are built directly (not parsed) so that extreme scales reach capped regardless of
+// parser behavior. Each conversion must finish quickly.
+func TestCappedExtremeExponents(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		unscaled int64
+		scale    inf.Scale // value = unscaled * 10^-scale
+		want     int64
+	}{
+		{"1e2147483000", 1, -2147483000, MaxCPUMilli},
+		{"1e31", 1, -31, MaxCPUMilli},
+		{"1e-2147483000", 1, 2147483000, 1},
+		{"1e-19", 1, 19, 1},
+		{"1e-18", 1, 18, 1},
+		{"1 core", 1, 0, 1000},
+		{"-1e2147483000", -1, -2147483000, 0},
+	} {
+		q := resource.NewDecimalQuantity(*inf.NewDec(tc.unscaled, tc.scale), resource.DecimalSI)
+		done := make(chan int64, 1)
+		go func() { done <- capped(*q, MaxCPUMilli, 1000, q.MilliValue) }()
+		select {
+		case got := <-done:
+			if got != tc.want {
+				t.Errorf("%s: got %d, want %d", tc.name, got, tc.want)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s: capped did not return within 2s", tc.name)
+		}
 	}
 }

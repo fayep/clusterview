@@ -1,6 +1,6 @@
 // Package cluster turns Nodes and Pods into the aggregated views used by both the
-// controller (ClusterView status) and the HTTP API. Everything here is a pure function of its
-// inputs so it can be unit-tested without a cluster.
+// controller (ClusterView status) and the HTTP API. Build and the Convert functions are pure;
+// Reader does the listing.
 package cluster
 
 import "time"
@@ -45,8 +45,8 @@ type Node struct {
 
 	Capacity    Resources `json:"capacity"`
 	Allocatable Resources `json:"allocatable"`
-	// Requested is the sum of container requests of non-terminated pods on the node
-	// (all namespaces, regardless of filter, because it describes node pressure).
+	// Requested is the sum of container requests of non-terminated pods on the node, from all
+	// namespaces regardless of the filter.
 	Requested Resources `json:"requested"`
 
 	PodCount  int            `json:"podCount"` // pods matching the namespace filter

@@ -77,7 +77,7 @@ func run() error {
 	}
 	cfg.UserAgent = version.UserAgent()
 
-	// clusterview_build_info{version,commit} 1, the conventional way to expose the running version.
+	// Exposes clusterview_build_info{version,commit,goversion} with value 1.
 	buildInfo := prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "clusterview_build_info",
 		Help: "Build information of the running clusterview operator.",
@@ -93,10 +93,11 @@ func run() error {
 		LeaderElection:          leaderElect,
 		LeaderElectionID:        "clusterview.example.com",
 		LeaderElectionNamespace: leaderElectionNamespace,
-		// Release the lease on shutdown so a new replica takes over immediately on rollout.
+		// The lease is released on shutdown; a new replica can take over without waiting for it
+		// to expire. The manager must not do leader-only work after its context is cancelled.
 		LeaderElectionReleaseOnCancel: true,
 		Cache: cache.Options{
-			// managedFields are a large share of each object's size and unused here.
+			// Cached objects have no managedFields; nothing reading from the cache may rely on them.
 			DefaultTransform: cache.TransformStripManagedFields(),
 		},
 	})
@@ -140,8 +141,7 @@ func run() error {
 	if err := mgr.AddHealthzCheck("ping", healthz.Ping); err != nil {
 		return err
 	}
-	// Ready once the informer cache has synced, so the Service doesn't route to a pod that
-	// would serve an empty cluster.
+	// /readyz fails until the informer cache has synced.
 	if err := mgr.AddReadyzCheck("cache-sync", func(req *http.Request) error {
 		c, cancel := context.WithTimeout(req.Context(), time.Second)
 		defer cancel()

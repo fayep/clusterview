@@ -8,7 +8,7 @@ import (
 
 // Hub fans out "something changed" signals to SSE subscribers. Signals are coalesced: no
 // matter how many informer events arrive, subscribers are notified at most once per interval.
-// Subscribers then re-fetch the view they're displaying, which keeps the hub filter-agnostic.
+// Signals carry no data; subscribers re-fetch whatever they display.
 type Hub struct {
 	interval time.Duration
 	notify   chan struct{}

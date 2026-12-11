@@ -2,12 +2,14 @@ package cluster
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 
@@ -56,8 +58,8 @@ func newPhaseMap() map[string]int {
 	return m
 }
 
-// Build aggregates nodes and pods into a Snapshot. Pods are not attached to nodes in the
-// snapshot (use PodsForNode for that) to keep the cluster-wide payload small.
+// Build aggregates nodes and pods into a Snapshot. The snapshot does not list pods; use
+// Reader.NodeDetail for the pods on a node.
 func Build(nodes []corev1.Node, pods []corev1.Pod, f Filter, now time.Time) Snapshot {
 	snap := Snapshot{
 		GeneratedAt: now,
@@ -224,7 +226,8 @@ func ConvertPod(p *corev1.Pod) Pod {
 		if ct.Ready {
 			ready++
 		}
-		out.Restarts += ct.Restarts
+		// Restart counts come from the kubelet; saturate rather than wrap when summing them.
+		out.Restarts = int32(min(int64(out.Restarts)+int64(max(ct.Restarts, 0)), math.MaxInt32))
 		// Surface the most actionable container reason (e.g. CrashLoopBackOff) at pod level.
 		if ct.Reason != "" && ct.Reason != "Completed" && out.Reason == "" {
 			out.Reason = ct.Reason
@@ -247,8 +250,8 @@ func isTerminated(p *corev1.Pod) bool {
 }
 
 // podRequests approximates the scheduler's view of a pod's requests:
-// max(sum(containers), max(initContainers)) + overhead. Sidecar (restartable init) container
-// semantics are intentionally ignored for simplicity.
+// max(sum(containers), max(initContainers)) + overhead. Sidecar (restartable init) containers
+// are treated as ordinary init containers, which under-counts pods that use them.
 func podRequests(p *corev1.Pod) Resources {
 	var sum, initMax Resources
 	for _, c := range p.Spec.Containers {
@@ -269,17 +272,76 @@ func podRequests(p *corev1.Pod) Resources {
 func fromResourceList(rl corev1.ResourceList) Resources {
 	var r Resources
 	if q, ok := rl[corev1.ResourceCPU]; ok {
-		r.CPUMilli = q.MilliValue()
+		r.CPUMilli = capped(q, MaxCPUMilli, 1000, q.MilliValue)
 	}
 	if q, ok := rl[corev1.ResourceMemory]; ok {
-		r.MemoryBytes = q.Value()
+		r.MemoryBytes = capped(q, MaxMemoryBytes, 1, q.Value)
 	}
 	if q, ok := rl[corev1.ResourcePods]; ok {
-		r.Pods = q.Value()
+		r.Pods = capped(q, MaxPods, 1, q.Value)
 	}
 	return r
 }
 
+// Caps applied to every individual quantity (a node's capacity or allocatable, or a single
+// container's request). Larger values are reported as the cap. Sums of capped values still
+// saturate at math.MaxInt64 (see add).
+const (
+	MaxCPUMilli    int64 = 65_536 * 1000 // 65,536 cores
+	MaxMemoryBytes int64 = 1 << 50       // 1 PiB
+	MaxPods        int64 = 65_536
+)
+
+// Decimal exponents accepted by capped. Values above 10^maxDecimalExponent are reported as the
+// cap; positive values below 10^minDecimalExponent as one unit (Kubernetes rounds tiny
+// quantities up to its smallest unit too).
+const (
+	maxDecimalExponent = 30
+	minDecimalExponent = -18
+)
+
+// capped returns conv() limited to [0, limit], where limit is in conv's unit and perUnit
+// converts the quantity's base unit to that unit. Before converting, q's decimal exponent is
+// checked with constant-time accessors; only quantities within the exponent bounds reach
+// AsApproximateFloat64 and conv. Use only operations whose cost is independent of q's exponent
+// before that check. The limits must stay far below math.MaxInt64 so that conv() cannot
+// overflow when the float approximation is under the limit.
+func capped(q resource.Quantity, limit, perUnit int64, conv func() int64) int64 {
+	if q.Sign() <= 0 {
+		return 0
+	}
+	switch e := decimalExponent(q); {
+	case e > maxDecimalExponent:
+		return limit
+	case e < minDecimalExponent:
+		return min(1, limit)
+	}
+	if q.AsApproximateFloat64()*float64(perUnit) >= float64(limit) {
+		return limit
+	}
+	return min(max(conv(), 0), limit)
+}
+
+// decimalExponent approximates floor(log10(|q|)) to within ±1, in time independent of q's scale.
+func decimalExponent(q resource.Quantity) int64 {
+	d := q.AsDec() // q is a copy; AsDec may change its internal representation
+	digits := int64(float64(d.UnscaledBig().BitLen()) * math.Log10(2))
+	return digits - int64(d.Scale())
+}
+
+// add sums resources, saturating at math.MaxInt64. Inputs must be non-negative (as produced by
+// capped).
 func (r Resources) add(o Resources) Resources {
-	return Resources{CPUMilli: r.CPUMilli + o.CPUMilli, MemoryBytes: r.MemoryBytes + o.MemoryBytes, Pods: r.Pods + o.Pods}
+	return Resources{
+		CPUMilli:    satAdd(r.CPUMilli, o.CPUMilli),
+		MemoryBytes: satAdd(r.MemoryBytes, o.MemoryBytes),
+		Pods:        satAdd(r.Pods, o.Pods),
+	}
+}
+
+func satAdd(a, b int64) int64 {
+	if b > 0 && a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
 }

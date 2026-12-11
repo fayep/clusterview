@@ -32,7 +32,7 @@ func testScheme(t *testing.T) *runtime.Scheme {
 }
 
 // TestReconcileWritesOnlyOnChangeOrHeartbeat checks the status-write policy with a fake client
-// and a controllable clock. The envtest suite covers watches and real API semantics.
+// and a controllable clock.
 func TestReconcileWritesOnlyOnChangeOrHeartbeat(t *testing.T) {
 	ctx := context.Background()
 	cv := &cvv1.ClusterView{

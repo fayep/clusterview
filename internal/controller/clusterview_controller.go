@@ -42,8 +42,8 @@ type ClusterViewReconciler struct {
 	Now func() time.Time
 }
 
-// Least-privilege RBAC. These markers generate deploy/rbac/role.yaml; the HTTP API's extra
-// needs (pods/log, events) are declared in internal/server.
+// These markers generate deploy/rbac/role.yaml, which grants only what they list: any new API
+// access needs a marker. The HTTP API's permissions (pods/log, events) are in internal/server.
 //
 // +kubebuilder:rbac:groups=clusterview.example.com,resources=clusterviews,verbs=list;watch
 // +kubebuilder:rbac:groups=clusterview.example.com,resources=clusterviews/status,verbs=update
@@ -110,9 +110,9 @@ func (r *ClusterViewReconciler) Reconcile(ctx context.Context, req reconcile.Req
 	return reconcile.Result{RequeueAfter: next}, nil
 }
 
-// writeStatus patches status if its content changed, or if the last write is older than the
-// refresh interval (heartbeat). Skipping no-op writes keeps API-server load independent of pod
-// churn that doesn't affect the summary.
+// writeStatus updates status if its content changed, or if the last write is older than the
+// refresh interval (heartbeat), and reports whether it wrote. lastSyncTime is excluded from the
+// change comparison.
 func (r *ClusterViewReconciler) writeStatus(ctx context.Context, cv *cvv1.ClusterView, desired *cvv1.ClusterViewStatus, now time.Time, interval time.Duration) (bool, error) {
 	if !statusChanged(&cv.Status, desired) && cv.Status.LastSyncTime != nil && now.Sub(cv.Status.LastSyncTime.Time) < interval {
 		return false, nil
@@ -120,9 +120,8 @@ func (r *ClusterViewReconciler) writeStatus(ctx context.Context, cv *cvv1.Cluste
 	desired.LastSyncTime = &metav1.Time{Time: now}
 
 	cv.Status = *desired
-	// Update (not a merge patch) sends the complete status and carries resourceVersion, so a
-	// write based on a stale cached object fails with a Conflict instead of clobbering newer
-	// data. Conflicts are rare because this controller is the only status writer.
+	// Update carries cv's resourceVersion: if cv is stale this returns a Conflict, which the
+	// caller requeues. The full status is sent, so every required field must be set.
 	if err := r.Status().Update(ctx, cv); err != nil {
 		if apierrors.IsNotFound(err) {
 			return false, nil
@@ -165,9 +164,10 @@ func (r *ClusterViewReconciler) now() time.Time {
 	return time.Now()
 }
 
-// SetupWithManager wires watches. Nodes and Pods aren't owned by a ClusterView, so their events
-// are mapped to the ClusterViews they can affect. Predicates drop updates that can't change the
-// summary (e.g. pod restart counts, node heartbeats), which is most of the event volume.
+// SetupWithManager wires watches. Node and Pod events are mapped to the ClusterViews they can
+// affect. The predicates pass only changes to fields the status summary reads (pod phase and
+// nodeName; node readiness and labels): if the summary starts reading another field, the
+// predicates must pass changes to it too.
 func (r *ClusterViewReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&cvv1.ClusterView{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).

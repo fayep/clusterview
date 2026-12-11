@@ -55,6 +55,33 @@ jobs:
       - name: Coverage summary
         run: go tool cover -func=cover.out | tail -1 >> "$GITHUB_STEP_SUMMARY"
 
+  fuzz:
+    name: Fuzz
+    runs-on: ubuntu-latest
+    needs: verify
+    steps:
+      - name: Fetch local actions
+        uses: actions/checkout@v5
+        with:
+          sparse-checkout: .github/actions
+      - uses: ./.github/actions/prepare-merge
+        with:
+          head-sha: ${{ inputs.head-sha || github.sha }}
+          base-sha: ${{ inputs.base-sha }}
+          branch: ${{ inputs.branch }}
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Fuzz each target
+        run: make fuzz FUZZTIME=30s
+      - name: Upload failing inputs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-failures
+          path: internal/**/testdata/fuzz/
+          if-no-files-found: ignore
+
   e2e:
     name: Build image and e2e on kind
     runs-on: ubuntu-latest

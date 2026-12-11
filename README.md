@@ -31,7 +31,8 @@ live pod logs.
 7. [Architecture](#architecture)
 8. [Design decisions and tradeoffs](#design-decisions-and-tradeoffs)
 9. [Testing, CI and releases](#testing-ci-and-releases)
-10. [Limitations and future work](#limitations-and-future-work)
+10. [Supported scale and limits](#supported-scale-and-limits)
+11. [Limitations and future work](#limitations-and-future-work)
 
 ---
 
@@ -126,6 +127,7 @@ kubectl -n clusterview-system get svc clusterview-public -w   # wait for EXTERNA
 | `make run` | Runs the operator locally against your current kubeconfig (installs the CRD first). |
 | `make unit` | Fast unit tests, no extra binaries needed. |
 | `make test` | All tests, including the envtest controller suite (downloads envtest binaries), with coverage. |
+| `make fuzz` | Runs each fuzz target for `FUZZTIME` (default 30s). |
 | `make lint` | golangci-lint (incl. gofmt/goimports), actionlint, esbuild JS syntax check, kubeconform, dependency license check. |
 | `make generate` | Regenerates deepcopy code, the CRD and the ClusterRole from Go markers. |
 | `make verify` | Everything CI's verify job runs: generated-file drift, lint, all tests. |
@@ -364,6 +366,7 @@ proxy (e.g. oauth2-proxy), restrict `loadBalancerSourceRanges`, or disable logs 
 | envtest | Real API server: watches drive updates (refreshInterval 1h, so the resync can't explain them), node readiness flips, pod deletion, namespace/selector views, CRD CEL validation and defaulting | `internal/controller/envtest_test.go` |
 | e2e (kind) | Image builds and deploys; status matches `kubectl`; reaction to a new pod via watch; RBAC allow/deny matrix; every API endpoint including logs and SSE; UI served | `hack/e2e.sh` |
 | Release scripts | Version bump rules, first release 0.1.0, semver ordering, idempotent re-runs, release-notes grouping, reproducible merge commits, merge-conflict handling (38 checks in throwaway git repos) | `hack/release-scripts_test.sh` |
+| Fuzz | `FuzzBuild`: random clusters (quantities, phases, restarts, unscheduled and dangling pods) must keep the aggregation invariants (values within caps, counts add up, filter doesn't change node requests). `FuzzHandler`: arbitrary paths and queries never panic or produce a 5xx, and `/api/` errors are always JSON. Runs 30s per target in CI; failing inputs are uploaded and, once committed under `testdata/fuzz/`, replayed by every `go test` | `internal/cluster`, `internal/server` |
 
 ### Branch → main → release pipeline
 
@@ -452,6 +455,43 @@ Dependabot keeps Go modules, actions and the base image current.
 and the pre-commit hook) fails the build if any dependency compiled into the binary has a
 forbidden, restricted, reciprocal or unknown license. Today every dependency is Apache-2.0,
 BSD or MIT/ISC. The image ships all third-party license texts under `/licenses`.
+
+## Supported scale and limits
+
+**Kubernetes limits.** The operator targets clusters within Kubernetes' own tested limits:
+5,000 nodes, 150,000 pods and 300,000 containers. Within those, aggregation is an in-memory
+pass over the informer cache. Memory is dominated by the pod cache (roughly a few KiB per pod
+with managed fields stripped), and the operator's 256 MiB memory limit should be raised for
+clusters beyond about 20,000 pods. It has been exercised on kind (3 nodes) and the `make dev`
+fake cluster, not at those limits.
+
+**Per-value caps.** Every individual resource value (a node's capacity or allocatable, or one
+container's request) is capped before aggregation, and anything larger is reported as the cap.
+The caps sit far above current hardware, so in practice they only affect corrupt or hostile
+objects. Such objects can exist: the API server accepts very large quantities, and a pod
+created with `spec.nodeName` set skips the scheduler but still counts on that node.
+
+| Value | Cap | Largest real-world values today |
+|---|---|---|
+| CPU | 65,536 cores | ~900–1,800 logical CPUs (largest single-system machines) |
+| Memory | 1 PiB | ~32–48 TiB |
+| Pods per node | 65,536 | 110 by default, a few hundred when tuned |
+
+The caps are `MaxCPUMilli`, `MaxMemoryBytes` and `MaxPods` in `internal/cluster/build.go`.
+Cluster and node totals are sums of capped values, and they saturate at the int64 maximum
+rather than wrapping. That can only happen with hostile values, e.g. 300,000 containers each
+requesting 1 PiB.
+
+**Other limits:**
+
+| Limit | Value |
+|---|---|
+| Events per node or pod returned by the API | 100 (newest first) |
+| Log lines (`tailLines`) | default 500, max 5,000 |
+| Log bytes per non-follow request | 4 MiB |
+| Live-update notifications | at most one per second per client |
+| Minimum `refreshInterval` | 5s (CEL-validated) |
+| Decimal exponent of a resource value | 10⁻¹⁸ to 10³⁰. Larger values are reported as the cap; smaller positive values as one unit |
 
 ## Limitations and future work
 
