@@ -14,8 +14,9 @@ live pod logs.
 - **Deployment:** distroless image, Kustomize manifests, least-privilege RBAC that's
   generated from code and asserted in e2e.
 - **Automation:** every pull request runs lint, unit, envtest, fuzz and kind e2e checks. Every
-  merged pull request is released with a semver tag derived from its branch prefix
-  (`feature/` → minor, `breaking/` → major, else patch), as a signed multi-arch image with
+  merged pull request is released with a semver tag derived from its
+  [Conventional Commits](https://www.conventionalcommits.org) (`feat` → minor, breaking →
+  major, else patch), as a signed multi-arch image with
   summarized notes.
 
 ---
@@ -136,7 +137,8 @@ kubectl -n clusterview-system get svc clusterview-public -w   # wait for EXTERNA
 | `make lint` | golangci-lint (incl. gofmt/goimports), shellcheck (scripts and workflow `run:` blocks, pinned version), actionlint, esbuild JS syntax check, kubeconform, dependency license check. |
 | `make generate` | Regenerates deepcopy code, the CRD and the ClusterRole from Go markers. |
 | `make verify` | Everything CI's verify job runs: generated-file drift, lint, all tests. |
-| `make hooks` | Installs a pre-commit hook (generated-file drift + lint + unit tests). |
+| `make hooks` | Installs git hooks: pre-commit (credentials, generated-file drift, lint, unit tests) and commit-msg (Conventional Commits). |
+| `make check-commits` | Checks that commits since `origin/main` (or `BASE=…`) are Conventional Commits, as CI does. |
 | `hack/github-setup.sh` | One-time GitHub repository configuration (token permissions, ruleset, auto-merge). |
 | `make changelog` | Writes the full changelog for all release tags to `dist/CHANGELOG.md`. |
 | `make version` | Shows the version a build would get and what the next release would be. |
@@ -371,7 +373,7 @@ proxy (e.g. oauth2-proxy), restrict `loadBalancerSourceRanges`, or disable logs 
 | Fake client | HTTP handlers (status codes, filtering, events sorting, logs, SSE); reconciler status-write policy (no-op skips, heartbeat, invalid spec) with an injectable clock | `internal/server`, `internal/controller` |
 | envtest | Real API server: watches drive updates (refreshInterval 1h, so the resync can't explain them), node readiness flips, pod deletion, namespace/selector views, CRD CEL validation and defaulting | `internal/controller/envtest_test.go` |
 | e2e (kind) | Image builds and deploys; status matches `kubectl`; reaction to a new pod via watch; RBAC allow/deny matrix; every API endpoint including logs and SSE; UI served | `hack/e2e.sh` |
-| Release scripts | Version bump rules, first release 0.1.0, semver ordering, idempotent re-runs, PR branch override for squash/rebase merges, release-notes grouping and PR links (42 checks in throwaway git repos) | `hack/release-scripts_test.sh` |
+| Release scripts | Commit-message validation (hook and range modes), version bumps from commit types and breaking-change footers, first release 0.1.0, semver ordering, idempotent re-runs, release-notes grouping by type and PR links (42 checks in throwaway git repos) | `hack/release-scripts_test.sh` |
 | Fuzz | `FuzzBuild`: random clusters (quantities, phases, restarts, unscheduled and dangling pods) must keep the aggregation invariants (values within caps, counts add up, filter doesn't change node requests). `FuzzHandler`: arbitrary paths and queries never panic or produce a 5xx, and `/api/` errors are always JSON. Runs 30s per target in CI; failing inputs are uploaded and, once committed under `testdata/fuzz/`, replayed by every `go test` | `internal/cluster`, `internal/server` |
 
 ### Pull request → main → release pipeline
@@ -385,33 +387,37 @@ proxy (e.g. oauth2-proxy), restrict `loadBalancerSourceRanges`, or disable logs 
 
  pull request merged into main (by a person, or by GitHub auto-merge / merge queue)
    └─ push to main → tag-release.yml
-        tag     : find the PR for the pushed commit, next semver from its head branch,
-                  annotated tag on that commit
+        tag     : next semver from the Conventional Commits since the last release,
+                  annotated tag on that commit (the PR is looked up for the notes)
         release : release.yml: make verify on that commit, image, signature, notes, GitHub release
 ```
 
 Nothing is merged automatically by these workflows; merging stays a pull request decision. To
 make passing checks a precondition, `hack/github-setup.sh` requires the check runs
-`checks / Generate, lint, test`, `checks / Fuzz` and `checks / Build image and e2e on kind` on
-`main`. GitHub's own "auto-merge" option and the merge
+`checks / Generate, lint, test`, `checks / Fuzz`, `checks / Build image and e2e on kind` and
+`Commit messages` on `main`. GitHub's own "auto-merge" option and the merge
 queue (`merge_group` is already handled by `ci.yml`) work with this unchanged.
 
-**Versioning** (`hack/next-version.sh`, [semver](https://semver.org)):
+**Commit messages** follow [Conventional Commits](https://www.conventionalcommits.org):
+`type(scope): description`, where type is one of `feat`, `fix`, `docs`, `refactor`, `perf`,
+`test`, `build`, `ci`, `chore`, `revert` or `style`, and the scope is optional. They're
+checked by the `commit-msg` hook (`make hooks`) and by the required *Commit messages* check on
+every pull request (`hack/check-commits.sh`). Dependabot writes `build(deps):` and `ci(deps):`
+messages.
 
-| Merged branch | Bump | Example |
+**Versioning** (`hack/next-version.sh`, [semver](https://semver.org)), from the commits since
+the last release:
+
+| Commits include | Bump | Example |
 |---|---|---|
-| `breaking/*` | major | 0.4.2 → 1.0.0 |
-| `feature/*` | minor | 0.4.2 → 0.5.0 |
+| a breaking change: `type!:` or a `BREAKING CHANGE:` footer | major | 0.4.2 → 1.0.0 |
+| a `feat` | minor | 0.4.2 → 0.5.0 |
 | anything else | patch | 0.4.2 → 0.4.3 |
 
-The first release is **0.1.0**. *Tag release* runs on every push to `main` and looks up the
-pull request the pushed commit belongs to (`GET /repos/{repo}/commits/{sha}/pulls`). The bump
-comes from that pull request's head branch, so it is the same for merge, squash and rebase
-merges. A commit with no pull request (only possible if the ruleset is bypassed) takes the
-branch from a "Merge pull request … from owner/feature/x" subject, otherwise it is a patch. A
-manual run (`workflow_dispatch`) does the same for the current `main`. Tagging is idempotent: an
-already-tagged commit is skipped. Run `make version` to see what the current checkout would be
-released as.
+The first release is **0.1.0**. *Tag release* runs on every push to `main`, i.e. every merged
+pull request, whatever the merge method. A manual run (`workflow_dispatch`) does the same for
+the current `main`. Tagging is idempotent: an already-tagged commit is skipped. Run
+`make version` to see what the current checkout would be released as.
 
 **One version, everywhere.** `internal/version` holds `Version`, `Commit` and `BuildDate`,
 set at link time with `-ldflags -X`:
@@ -435,9 +441,11 @@ version the image was built with.
 - Signs the image keylessly with cosign.
 - Publishes a GitHub release titled `ClusterView X.Y.Z` with a digest-pinned `install.yaml`,
   the sample ClusterViews, and summarized release notes from `hack/release-notes.sh`. The notes
-  have a headline for the bump type, a one-line summary ("4 commits from 1 merged branch: 1
-  addition, 2 fixes, …" plus diff stats), Breaking / Added / Fixed / Changed sections, the
-  merged branches, install commands, the image digest and a compare link.
+  have a headline for the kind of release, a one-line summary ("4 commits from 1 merged
+  branch: 1 addition, 2 fixes, …" plus diff stats), sections by commit type (Breaking changes,
+  Added, Fixed, Performance, Documentation, Maintenance) with the scope in bold, the merged
+  pull requests, install commands, the image digest and a compare link. Commits from before
+  the convention are grouped by their first word.
 - Runs `make verify` on the tagged commit first, because `main` may have moved since the pull
   request's checks ran, so nothing is published without passing the gate. (Enable "Require
   branches to be up to date" or the merge queue if you also want e2e to have run against the
@@ -451,8 +459,8 @@ version the image was built with.
 admin. It is idempotent and sets:
 - default `GITHUB_TOKEN` permissions to read-only (every workflow job declares the permissions
   it needs, e.g. `contents: write` to tag, `packages: write` to push images),
-- a ruleset on `main`: changes only through pull requests, the three Checks jobs must pass, no
-  force pushes or deletion,
+- a ruleset on `main`: changes only through pull requests, the Checks jobs and *Commit
+  messages* must pass, no force pushes or deletion,
 - "Allow auto-merge" (opt-in per pull request) and deleting head branches after merge.
 
 Rulesets need a public repository or a paid plan. Making the GHCR package public is a manual

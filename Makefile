@@ -115,8 +115,12 @@ verify-generated: generate ## Fail if generated code/manifests are out of date
 .PHONY: verify
 verify: verify-generated lint test ## Everything CI checks (except e2e)
 
+.PHONY: check-commits
+check-commits: ## Check that commits since BASE (default origin/main) are Conventional Commits
+	hack/check-commits.sh $(or $(BASE),origin/main)..HEAD
+
 .PHONY: hooks
-hooks: ## Install the git pre-commit hook (generate drift + lint + unit tests)
+hooks: ## Install git hooks: pre-commit (credentials, generated files, lint, unit tests), commit-msg (Conventional Commits)
 	git config core.hooksPath hack/hooks
 	@echo "pre-commit hook installed"
 

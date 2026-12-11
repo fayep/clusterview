@@ -3,12 +3,14 @@
 #
 #   hack/release-notes.sh TAG [PREVIOUS] [IMAGE_REF]
 #
-# Commits are grouped by intent from their subject line (Added / Fixed / Changed), merged pull
-# requests and branches are listed, and a one-paragraph summary leads the notes.
+# Commits are grouped by their Conventional Commits type (see conventional.sh): breaking
+# changes, feat -> Added, fix -> Fixed, perf -> Performance, docs -> Documentation, everything
+# else -> Maintenance. Commits from before the convention are grouped by their first word
+# instead. The headline states the kind of release (major/minor/patch, from the version
+# numbers), merged pull requests and branches are listed, and a summary leads the notes.
 # Env: GITHUB_REPOSITORY (owner/repo) enables compare, install and pull request links.
-#      BUMP (major|minor|patch) sets the headline; otherwise it is derived from the merged
-#      branches. SOURCE_BRANCH and PR_NUMBER add the triggering pull request if its merge
-#      commit doesn't name it (squash and rebase merges).
+#      SOURCE_BRANCH and PR_NUMBER add the triggering pull request if its merge commit
+#      doesn't name it (squash and rebase merges).
 #      FORMAT=changelog emits a dated "## [X.Y.Z] - YYYY-MM-DD" section without install and
 #      image details, for hack/changelog.sh.
 set -euo pipefail
@@ -25,9 +27,12 @@ range=$tag
 
 # Written for bash 3.2 (stock macOS) as well as CI: no mapfile, and empty arrays are expanded
 # with ${a[@]+"${a[@]}"} so `set -u` doesn't treat them as unbound.
-subjects=()
-while IFS= read -r line; do [[ -n "$line" ]] && subjects+=("$line"); done \
-  < <(git log --no-merges --reverse --format='%s' "$range")
+# shellcheck source=hack/next-version.sh
+source "$(dirname "$0")/next-version.sh"   # semver helpers and conventional.sh
+
+commits=()
+while IFS= read -r c; do [[ -n "$c" ]] && commits+=("$c"); done \
+  < <(git log --no-merges --reverse --format=%H "$range")
 
 # merged: "branch|pr" for each merged pull request or branch, oldest first.
 merged=()
@@ -47,31 +52,44 @@ if [[ -n "${SOURCE_BRANCH:-}" ]]; then
   add_merged "$SOURCE_BRANCH" "${PR_NUMBER:-}"
 fi
 
-added=() fixed=() changed=() breaking=()
-for s in ${subjects[@]+"${subjects[@]}"}; do
+breaking=() added=() fixed=() perf=() docs=() maint=() changed=()
+for c in ${commits[@]+"${commits[@]}"}; do
+  s=$(git log -1 --format=%s "$c")
+  body=$(git log -1 --format=%b "$c")
+  if cc_parse "$s"; then
+    entry=$CC_DESC
+    [[ -n "$CC_SCOPE" ]] && entry="**$CC_SCOPE:** $CC_DESC"
+    if cc_is_breaking "$s" "$body"; then
+      breaking+=("$entry")
+      continue
+    fi
+    case "$CC_TYPE" in
+      feat) added+=("$entry") ;;
+      fix) fixed+=("$entry") ;;
+      perf) perf+=("$entry") ;;
+      docs) docs+=("$entry") ;;
+      *) maint+=("$entry") ;;
+    esac
+    continue
+  fi
+  # Commits from before the convention: group by their first word.
   lower=$(tr '[:upper:]' '[:lower:]' <<<"$s")
-  if [[ "$s" == *"BREAKING"* || "$lower" =~ ^[a-z]+(\(.*\))?!: ]]; then
+  if [[ "$s" == *"BREAKING"* ]]; then
     breaking+=("$s")
-  elif [[ "$lower" =~ ^(feat(\(.*\))?:|add|implement|introduce|support|enable|allow|new) ]]; then
+  elif [[ "$lower" =~ ^(add|implement|introduce|support|enable|allow|new) ]]; then
     added+=("$s")
-  elif [[ "$lower" =~ ^(fix(\(.*\))?:|fix|correct|resolve|repair|prevent|handle|avoid) ]]; then
+  elif [[ "$lower" =~ ^(fix|correct|resolve|repair|prevent|handle|avoid) ]]; then
     fixed+=("$s")
   else
     changed+=("$s")
   fi
 done
 
-kind=${BUMP:-}
-if [[ -z "$kind" ]]; then
-  kind="patch"
-  for m in ${merged[@]+"${merged[@]}"}; do
-    case "${m%%|*}" in
-      breaking/*) kind="major" ;;
-      feature/*) [[ "$kind" == patch ]] && kind="minor" ;;
-    esac
-  done
+if [[ -z "$prev" ]]; then
+  kind="initial"
+else
+  kind=$(bump_between "${prev#v}" "$version")
 fi
-[[ -z "$prev" ]] && kind="initial"
 
 # plural N SINGULAR [PLURAL]: "1 fix", "2 fixes"; PLURAL defaults to SINGULAR + "s".
 plural() { if (($1 == 1)); then echo "$1 $2"; else echo "$1 ${3:-${2}s}"; fi; }
@@ -100,12 +118,15 @@ fi
     patch) echo "Patch release with fixes and maintenance; backwards compatible." ;;
   esac
   echo
-  summary="This release contains $(plural "${#subjects[@]}" commit)"
+  summary="This release contains $(plural "${#commits[@]}" commit)"
   ((${#merged[@]})) && summary+=" from $(plural "${#merged[@]}" "merged branch" "merged branches")"
   parts=()
   ((${#breaking[@]})) && parts+=("$(plural "${#breaking[@]}" "breaking change")")
   ((${#added[@]})) && parts+=("$(plural "${#added[@]}" addition)")
   ((${#fixed[@]})) && parts+=("$(plural "${#fixed[@]}" fix fixes)")
+  ((${#perf[@]})) && parts+=("$(plural "${#perf[@]}" "performance improvement")")
+  ((${#docs[@]})) && parts+=("$(plural "${#docs[@]}" "documentation change")")
+  ((${#maint[@]})) && parts+=("$(plural "${#maint[@]}" "maintenance change")")
   ((${#changed[@]})) && parts+=("$(plural "${#changed[@]}" "other change")")
   if ((${#parts[@]})); then
     joined=$(printf '%s, ' "${parts[@]}")
@@ -129,6 +150,9 @@ fi
   section "⚠️ Breaking changes" ${breaking[@]+"${breaking[@]}"}
   section "Added" ${added[@]+"${added[@]}"}
   section "Fixed" ${fixed[@]+"${fixed[@]}"}
+  section "Performance" ${perf[@]+"${perf[@]}"}
+  section "Documentation" ${docs[@]+"${docs[@]}"}
+  section "Maintenance" ${maint[@]+"${maint[@]}"}
   section "Changed" ${changed[@]+"${changed[@]}"}
 
   if ((${#merged[@]})); then

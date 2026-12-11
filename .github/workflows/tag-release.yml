@@ -1,11 +1,11 @@
 name: Tag release
 
 # Runs for every push to main, which (with the main ruleset) means every merged pull request:
-# finds the pull request the pushed commit belongs to, computes the next semver from its head
-# branch (breaking/ -> major, feature/ -> minor, else patch; first release 0.1.0; see
-# hack/next-version.sh), tags the commit and publishes the release. A commit with no associated
-# pull request takes its branch from the commit subject, else patch. workflow_dispatch does the
-# same for the current main HEAD. A commit that is already tagged is skipped.
+# computes the next semver from the Conventional Commits since the last release (breaking ->
+# major, feat -> minor, else patch; first release 0.1.0; see hack/next-version.sh), tags the
+# commit and publishes the release. The pull request the commit belongs to is looked up for the
+# release notes. workflow_dispatch does the same for the current main HEAD. A commit that is
+# already tagged is skipped.
 on:
   push:
     branches: [main]
@@ -28,7 +28,7 @@ jobs:
       tag: ${{ steps.next.outputs.tag }}
       previous: ${{ steps.next.outputs.previous }}
       bump: ${{ steps.next.outputs.bump }}
-      branch: ${{ steps.next.outputs.branch }}
+      branch: ${{ steps.pr.outputs.branch }}
       pr: ${{ steps.pr.outputs.number }}
       created: ${{ steps.push.outputs.created }}
     steps:
@@ -56,21 +56,13 @@ jobs:
           echo "Pull request: ${pr:-none}"
 
       - id: next
-        env:
-          BRANCH: ${{ steps.pr.outputs.branch }}
-        run: |
-          set -euo pipefail
-          if [[ -n "$BRANCH" ]]; then
-            hack/next-version.sh --branch "$BRANCH" "$GITHUB_SHA" | tee -a "$GITHUB_OUTPUT"
-          else
-            hack/next-version.sh "$GITHUB_SHA" | tee -a "$GITHUB_OUTPUT"
-          fi
+        run: hack/next-version.sh "$GITHUB_SHA" | tee -a "$GITHUB_OUTPUT"
 
       - id: push
         env:
           TAG: ${{ steps.next.outputs.tag }}
           BUMP: ${{ steps.next.outputs.bump }}
-          BRANCH: ${{ steps.next.outputs.branch }}
+          BRANCH: ${{ steps.pr.outputs.branch }}
           PR: ${{ steps.pr.outputs.number }}
         run: |
           set -euo pipefail
@@ -94,7 +86,6 @@ jobs:
     with:
       tag: ${{ needs.tag.outputs.tag }}
       previous: ${{ needs.tag.outputs.previous }}
-      bump: ${{ needs.tag.outputs.bump }}
       branch: ${{ needs.tag.outputs.branch }}
       pr: ${{ needs.tag.outputs.pr }}
     permissions:

@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Installed with `make hooks`. Rejects commit messages that aren't Conventional Commits.
+set -euo pipefail
+exec "$(git rev-parse --show-toplevel)/hack/check-commits.sh" --message-file "$1"
