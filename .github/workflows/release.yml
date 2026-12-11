@@ -65,7 +65,7 @@ jobs:
             echo "image=ghcr.io/${REPO,,}"   # registry paths must be lowercase
           } | tee -a "$GITHUB_OUTPUT"
 
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
 
