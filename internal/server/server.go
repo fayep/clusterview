@@ -140,7 +140,7 @@ func (s *Server) Handler() http.Handler {
 		writeJSONError(w, http.StatusNotFound, "not found")
 	})
 	if s.opts.Static != nil {
-		mux.Handle("GET /", http.FileServerFS(s.opts.Static))
+		mux.Handle("GET /", noCache(http.FileServerFS(s.opts.Static)))
 	}
 	return mux
 }
@@ -321,6 +321,16 @@ func (s *Server) handlePodLogs(w http.ResponseWriter, r *http.Request) {
 	if _, err := io.Copy(flushWriter{w}, stream); err != nil && r.Context().Err() == nil {
 		s.opts.Log.V(1).Info("log stream ended with error", "pod", ns+"/"+name, "err", err.Error())
 	}
+}
+
+// noCache makes browsers revalidate UI files on every load, so a page reloaded after the
+// operator is upgraded gets the new JS and CSS (embedded files carry no modification time to
+// revalidate against otherwise).
+func noCache(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-cache")
+		h.ServeHTTP(w, r)
+	})
 }
 
 // flushWriter flushes after every write so followed logs reach the browser immediately.
