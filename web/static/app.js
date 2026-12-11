@@ -88,10 +88,32 @@ function copyButton(text, label) {
   return btn;
 }
 
-// copyable renders an identifier followed by its copy button, or a dash if text is empty.
-function copyable(text, label, cls = "mono") {
+// copyable renders an identifier followed by its copy button, or a dash if text is empty. The
+// button always copies text; display, if given, is shown instead.
+function copyable(text, label, cls = "mono", display = text) {
   if (!text) return h("span", { class: "muted" }, "–");
-  return h("span", { class: `copyable ${cls}` }, h("span", {}, text), copyButton(text, label));
+  return h("span", { class: `copyable ${cls}` }, h("span", {}, display), copyButton(text, label));
+}
+
+// versionLabel shortens a build version for display: "0.2.0" → "v0.2.0"; git describe output
+// "0.2.0-6-g21dba02" (6 commits after v0.2.0) → "v0.2.0+6", keeping a "-dirty" suffix;
+// "0.0.0-dev.<sha>" (no release yet) → "dev". Anything else is shown as is.
+function versionLabel(version) {
+  const m = /^(\d+\.\d+\.\d+)(?:-(\d+)-g[0-9a-f]+)?(-dirty)?$/.exec(version);
+  if (m) return `v${m[1]}${m[2] ? `+${m[2]}` : ""}${m[3] || ""}`;
+  if (version.startsWith("0.0.0-dev")) return "dev";
+  return version;
+}
+
+// renderVersion shows "<version> · <short commit>", each with a button copying the full value.
+function renderVersion(v) {
+  const el = $("#version");
+  el.replaceChildren(
+    copyable(v.version, "version", "mono muted", versionLabel(v.version)),
+    h("span", { class: "muted", "aria-hidden": "true" }, "·"),
+    copyable(v.commit, "commit", "mono muted", v.commit.slice(0, 7)),
+  );
+  el.title = `version ${v.version}, commit ${v.commit}, built ${v.buildDate}`;
 }
 
 // ---------- formatting ----------
@@ -502,17 +524,7 @@ setInterval(() => { if ($("#live").className !== "live on") refresh(); }, 15000)
 
 window.addEventListener("hashchange", () => { readHash(); refresh(); });
 
-api("/api/version")
-  .then((v) => {
-    const el = $("#version");
-    const shown = /^\d/.test(v.version) ? `v${v.version}` : v.version;
-    el.replaceChildren(
-      copyable(shown, "version", "mono muted"),
-      h("span", { class: "copyable mono muted" }, h("span", {}, v.commit.slice(0, 7)), copyButton(v.commit, "commit")),
-    );
-    el.title = `commit ${v.commit}, built ${v.buildDate}`;
-  })
-  .catch(() => {});
+api("/api/version").then(renderVersion).catch(() => {});
 
 readHash();
 refresh();

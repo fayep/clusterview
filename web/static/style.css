@@ -112,7 +112,7 @@ tr:hover .copy, .copyable:hover .copy, .version:hover .copy, .copy:focus-visible
 .copy:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .copy.copied { color: var(--ok); opacity: 1; }
 .copy.copy-failed { color: var(--bad); opacity: 1; }
-.version { display: inline-flex; align-items: center; gap: 2px; }
+.version { display: inline-flex; align-items: center; gap: 6px; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 .chip { display: inline-block; padding: 0 6px; margin-right: 4px; border-radius: 4px; background: var(--surface-2); font-size: 12px; }
 
