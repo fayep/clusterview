@@ -3,6 +3,9 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
+echo "pre-commit: checking for credentials"
+hack/check-secrets.sh
+
 echo "pre-commit: checking generated files"
 make -s generate >/dev/null
 generated=$(make -s print-generated)

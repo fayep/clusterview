@@ -2,3 +2,11 @@
 *.test
 cover.out
 /dist/
+
+# Credentials: never commit. hack/hooks/pre-commit also rejects these.
+*kubeconfig*
+*KUBECONFIG*
+*.kubeconfig
+.kube/
+.env
+.env.*
