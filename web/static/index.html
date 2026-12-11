@@ -18,7 +18,7 @@
     </label>
     <span id="view-desc" class="muted"></span>
     <span class="spacer"></span>
-    <span id="version" class="muted mono" title="Operator version"></span>
+    <span id="version" class="version" title="Operator version"></span>
     <span id="live" class="live" title="Live updates">
       <span class="dot"></span><span id="live-text">connecting…</span>
     </span>
@@ -51,6 +51,8 @@
 
     <section id="node-detail" class="card" hidden></section>
   </main>
+
+  <div id="announce" class="sr-only" role="status" aria-live="polite"></div>
 
   <dialog id="pod-dialog" aria-labelledby="pod-title">
     <div class="dialog-head">
