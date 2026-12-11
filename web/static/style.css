@@ -99,6 +99,21 @@ main { max-width: 1400px; margin: 0 auto; padding: 20px 24px 48px; display: grid
 .s-warn { color: var(--warn); }
 .s-bad { color: var(--bad); }
 .s-info { color: var(--info); }
+.copyable { display: inline-flex; align-items: center; gap: 3px; max-width: 100%; vertical-align: middle; }
+.copyable > span { overflow-wrap: anywhere; }
+.copy {
+  display: inline-flex; align-items: center; justify-content: center; flex: none;
+  padding: 2px; border: none; border-radius: 4px; background: none; line-height: 0;
+  color: var(--muted); opacity: .45; cursor: pointer;
+}
+.copy svg { fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+tr:hover .copy, .copyable:hover .copy, .version:hover .copy, .copy:focus-visible { opacity: 1; }
+.copy:hover { color: var(--accent); background: var(--surface-2); }
+.copy:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.copy.copied { color: var(--ok); opacity: 1; }
+.copy.copy-failed { color: var(--bad); opacity: 1; }
+.version { display: inline-flex; align-items: center; gap: 2px; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 .chip { display: inline-block; padding: 0 6px; margin-right: 4px; border-radius: 4px; background: var(--surface-2); font-size: 12px; }
 
 .meter { display: grid; gap: 3px; min-width: 150px; }

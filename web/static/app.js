@@ -24,6 +24,76 @@ function h(tag, attrs, ...children) {
 }
 const $ = (sel) => document.querySelector(sel);
 
+// ---------- copy to clipboard ----------
+
+const SVG_NS = "http://www.w3.org/2000/svg";
+const ICONS = {
+  copy: ["M5.5 2.5h6a1 1 0 0 1 1 1v6", "M3.5 5h6a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1h-6a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1z"],
+  check: ["M3 8.5l3 3 7-7"],
+  cross: ["M4 4l8 8", "M12 4l-8 8"],
+};
+function icon(name) {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  for (const [k, v] of Object.entries({ viewBox: "0 0 16 16", width: "14", height: "14", "aria-hidden": "true" })) svg.setAttribute(k, v);
+  for (const d of ICONS[name]) {
+    const path = document.createElementNS(SVG_NS, "path");
+    path.setAttribute("d", d);
+    svg.append(path);
+  }
+  return svg;
+}
+
+// navigator.clipboard exists only in secure contexts (https or localhost); the UI may also be
+// served over plain http (e.g. a LoadBalancer IP), where the textarea fallback is used.
+async function writeClipboard(text) {
+  if (navigator.clipboard && window.isSecureContext) {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  const ta = h("textarea", { readonly: true, style: "position:fixed;top:-1000px;opacity:0" });
+  ta.value = text;
+  document.body.append(ta);
+  ta.select();
+  try {
+    if (!document.execCommand("copy")) throw new Error("copy command was rejected");
+  } finally {
+    ta.remove();
+  }
+}
+
+// copyButton copies text when clicked. Clicks and key presses don't reach enclosing elements,
+// so a button inside a clickable table row doesn't also select the row.
+function copyButton(text, label) {
+  const name = label ? `${label} ${text}` : text;
+  const btn = h("button", { type: "button", class: "copy", title: `Copy ${label || ""}`.trim(), "aria-label": `Copy ${name}` }, icon("copy"));
+  let timer;
+  const show = (state, title) => {
+    clearTimeout(timer);
+    btn.className = state ? `copy ${state}` : "copy";
+    btn.title = title;
+    btn.replaceChildren(icon(state === "copied" ? "check" : state === "copy-failed" ? "cross" : "copy"));
+  };
+  btn.addEventListener("keydown", (e) => e.stopPropagation());
+  btn.addEventListener("click", async (e) => {
+    e.stopPropagation();
+    try {
+      await writeClipboard(text);
+      show("copied", "Copied");
+      $("#announce").textContent = `Copied ${name}`;
+    } catch (err) {
+      show("copy-failed", `Copy failed: ${err.message || err}`);
+    }
+    timer = setTimeout(() => show("", `Copy ${label || ""}`.trim()), 1500);
+  });
+  return btn;
+}
+
+// copyable renders an identifier followed by its copy button, or a dash if text is empty.
+function copyable(text, label, cls = "mono") {
+  if (!text) return h("span", { class: "muted" }, "–");
+  return h("span", { class: `copyable ${cls}` }, h("span", {}, text), copyButton(text, label));
+}
+
 // ---------- formatting ----------
 
 function fmtCPU(milli) {
@@ -160,7 +230,7 @@ function renderNodes() {
       onclick: select, onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); select(); } },
     },
     h("td", {}, nodeBadge(n)),
-    h("td", { class: "mono" }, n.name),
+    h("td", {}, copyable(n.name, "node name")),
     h("td", {}, n.roles.length ? n.roles.map((r) => h("span", { class: "chip" }, r)) : h("span", { class: "muted" }, "–")),
     h("td", {}, meter(n.requested.cpuMilli, n.allocatable.cpuMilli, fmtCPU, `capacity ${fmtCPU(n.capacity.cpuMilli)}, allocatable ${fmtCPU(n.allocatable.cpuMilli)}`)),
     h("td", {}, meter(n.requested.memoryBytes, n.allocatable.memoryBytes, fmtBytes, `capacity ${fmtBytes(n.capacity.memoryBytes)}, allocatable ${fmtBytes(n.allocatable.memoryBytes)}`)),
@@ -201,8 +271,8 @@ function renderNodeDetail(events) {
   const podRows = pods.map((p) => {
     const open = () => openPod(p);
     return h("tr", { tabindex: 0, onclick: open, onkeydown: (e) => { if (e.key === "Enter") open(); } },
-      h("td", { class: "mono" }, p.namespace),
-      h("td", { class: "mono" }, p.name),
+      h("td", {}, copyable(p.namespace, "namespace")),
+      h("td", {}, copyable(p.name, "pod name")),
       h("td", {}, phaseBadge(p)),
       h("td", {}, p.ready),
       h("td", { class: p.restarts > 0 ? "s-warn" : "" }, p.restarts),
@@ -212,7 +282,7 @@ function renderNodeDetail(events) {
 
   sec.replaceChildren(
     h("div", { class: "card-head" },
-      h("h2", {}, h("span", { class: "mono" }, d.name)), nodeBadge(d),
+      h("h2", {}, copyable(d.name, "node name")), nodeBadge(d),
       h("span", { class: "spacer" }),
       h("button", { type: "button", onclick: () => selectNode("") }, "Close")),
 
@@ -220,7 +290,7 @@ function renderNodeDetail(events) {
       h("div", {},
         h("h3", {}, "Node"),
         h("dl", { class: "kv" },
-          h("dt", {}, "Internal IP"), h("dd", { class: "mono" }, d.internalIP || "–"),
+          h("dt", {}, "Internal IP"), h("dd", {}, copyable(d.internalIP, "internal IP")),
           h("dt", {}, "Kubelet"), h("dd", { class: "mono" }, d.kubeletVersion || "–"),
           h("dt", {}, "OS image"), h("dd", {}, d.osImage || "–"),
           h("dt", {}, "Architecture"), h("dd", {}, d.architecture || "–"),
@@ -278,7 +348,7 @@ let logAbort = null;
 function openPod(p) {
   state.pod = p;
   const dlg = $("#pod-dialog");
-  $("#pod-title").replaceChildren(h("span", { class: "mono" }, `${p.namespace}/${p.name}`), " ", phaseBadge(p));
+  $("#pod-title").replaceChildren(copyable(p.namespace, "namespace", "mono muted"), h("span", { class: "muted" }, " / "), copyable(p.name, "pod name"), " ", phaseBadge(p));
 
   const containerSel = h("select", { "aria-label": "Container" }, p.containers.map((c) => h("option", { value: c.name }, c.name)));
   const tailSel = h("select", { "aria-label": "Lines" }, [100, 500, 2000].map((n) => h("option", { value: n, selected: n === 500 }, `last ${n} lines`)));
@@ -293,8 +363,8 @@ function openPod(p) {
   $("#pod-body").replaceChildren(
     h("div", { class: "grid-2" },
       h("dl", { class: "kv" },
-        h("dt", {}, "Node"), h("dd", { class: "mono" }, p.nodeName || "unscheduled"),
-        h("dt", {}, "Pod IP"), h("dd", { class: "mono" }, p.podIP || "–"),
+        h("dt", {}, "Node"), h("dd", {}, p.nodeName ? copyable(p.nodeName, "node name") : "unscheduled"),
+        h("dt", {}, "Pod IP"), h("dd", {}, copyable(p.podIP, "pod IP")),
         h("dt", {}, "Ready"), h("dd", {}, p.ready),
         h("dt", {}, "Restarts"), h("dd", {}, p.restarts),
         h("dt", {}, "Age"), h("dd", {}, fmtAge(p.createdAt))),
@@ -303,7 +373,7 @@ function openPod(p) {
     h("div", { class: "table-wrap" }, h("table", { class: "table" },
       h("thead", {}, h("tr", {}, ["Name", "Image", "State", "Ready", "Restarts", "Reason"].map((t) => h("th", {}, t)))),
       h("tbody", {}, p.containers.map((c) => h("tr", {},
-        h("td", { class: "mono" }, c.name), h("td", { class: "mono wrap" }, c.image), h("td", {}, c.state),
+        h("td", {}, copyable(c.name, "container name")), h("td", { class: "wrap" }, copyable(c.image, "image")), h("td", {}, c.state),
         h("td", {}, c.ready ? "yes" : "no"), h("td", {}, c.restarts), h("td", { class: "s-bad" }, c.reason || "")))))),
     h("h3", {}, "Events"),
     eventsBox,
@@ -435,7 +505,11 @@ window.addEventListener("hashchange", () => { readHash(); refresh(); });
 api("/api/version")
   .then((v) => {
     const el = $("#version");
-    el.textContent = /^\d/.test(v.version) ? `v${v.version}` : v.version;
+    const shown = /^\d/.test(v.version) ? `v${v.version}` : v.version;
+    el.replaceChildren(
+      copyable(shown, "version", "mono muted"),
+      h("span", { class: "copyable mono muted" }, h("span", {}, v.commit.slice(0, 7)), copyButton(v.commit, "commit")),
+    );
     el.title = `commit ${v.commit}, built ${v.buildDate}`;
   })
   .catch(() => {});
