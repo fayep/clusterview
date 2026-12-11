@@ -1,0 +1,13 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: clusterview
+  namespace: clusterview-system
+  labels:
+    app.kubernetes.io/name: clusterview
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: clusterview
+  ports:
+    - { name: http, port: 80, targetPort: http }

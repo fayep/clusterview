@@ -1,0 +1,16 @@
+# Observes the whole cluster.
+apiVersion: clusterview.example.com/v1alpha1
+kind: ClusterView
+metadata:
+  name: cluster
+spec:
+  refreshInterval: 30s
+---
+# Observes only system workloads.
+apiVersion: clusterview.example.com/v1alpha1
+kind: ClusterView
+metadata:
+  name: system
+spec:
+  namespaces: [kube-system, clusterview-system]
+  refreshInterval: 1m

@@ -1,16 +1,23 @@
 IMG ?= clusterview:dev
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 KIND_CLUSTER ?= clusterview
 NAMESPACE ?= clusterview-system
 
 LOCALBIN ?= $(CURDIR)/bin
 CONTROLLER_GEN ?= $(LOCALBIN)/controller-gen
 SETUP_ENVTEST ?= $(LOCALBIN)/setup-envtest
+GOLANGCI_LINT ?= $(LOCALBIN)/golangci-lint
 CONTROLLER_TOOLS_VERSION ?= v0.23.0
+GOLANGCI_LINT_VERSION ?= v2.15.0
 ENVTEST_K8S_VERSION ?= 1.37.x
+ACTIONLINT_VERSION ?= v1.7.7
+KUSTOMIZE_VERSION ?= v5.7.1
+KUBECONFORM_VERSION ?= v0.7.0
 
+.DEFAULT_GOAL := help
 .PHONY: help
-help: ## Show targets
-	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
+help: ## Show this help
+	@awk 'BEGIN {FS = ":.*##"} /^[a-zA-Z_-]+:.*?##/ { printf "  \033[36m%-14s\033[0m %s\n", $$1, $$2 } /^##@/ { printf "\n\033[1m%s\033[0m\n", substr($$0, 5) }' $(MAKEFILE_LIST)
 
 ##@ Development
 
@@ -20,55 +27,84 @@ generate: $(CONTROLLER_GEN) ## Generate deepcopy code, CRD and ClusterRole from 
 	$(CONTROLLER_GEN) crd paths=./api/... output:crd:artifacts:config=deploy/crd
 	$(CONTROLLER_GEN) rbac:roleName=clusterview-manager paths=./internal/... output:rbac:artifacts:config=deploy/rbac
 
-.PHONY: fmt vet
-fmt: ## go fmt
-	go fmt ./...
-vet: ## go vet
-	go vet ./...
-
 .PHONY: lint
-lint: ## Run golangci-lint
-	golangci-lint run ./...
+lint: $(GOLANGCI_LINT) lint-manifests ## Lint Go (incl. gofmt/goimports), workflows and manifests
+	$(GOLANGCI_LINT) run ./...
+	go run github.com/rhysd/actionlint/cmd/actionlint@$(ACTIONLINT_VERSION)
+
+.PHONY: lint-manifests
+lint-manifests: ## Render the kustomization and schema-validate all manifests
+	@mkdir -p dist
+	go run sigs.k8s.io/kustomize/kustomize/v5@$(KUSTOMIZE_VERSION) build deploy > dist/lint-render.yaml
+	go run github.com/yannh/kubeconform/cmd/kubeconform@$(KUBECONFORM_VERSION) -strict -summary \
+		-ignore-missing-schemas dist/lint-render.yaml deploy/samples deploy/optional
 
 .PHONY: unit
-unit: ## Run unit tests only (no envtest binaries needed)
+unit: ## Fast unit tests (no envtest binaries needed)
 	go test ./... -race -count=1 -short
 
 .PHONY: test
-test: generate vet $(SETUP_ENVTEST) ## Run unit + envtest controller tests
-	KUBEBUILDER_ASSETS="$$($(SETUP_ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" \
-		go test ./... -race -count=1
+test: $(SETUP_ENVTEST) ## All tests incl. envtest controller tests, with coverage
+	KUBEBUILDER_ASSETS="$$($(SETUP_ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" REQUIRE_ENVTEST=1 \
+		go test ./... -race -count=1 -coverprofile=cover.out
 
-.PHONY: build
-build: generate ## Build the operator binary
-	go build -o bin/clusterview ./cmd
+.PHONY: verify-generated
+verify-generated: generate ## Fail if generated code/manifests are out of date
+	@git diff --exit-code -- api deploy || { echo "Generated files are stale: run 'make generate' and commit."; exit 1; }
 
-.PHONY: run
-run: generate ## Run the operator against the current kubeconfig (no leader election); UI at http://localhost:8080
+.PHONY: verify
+verify: verify-generated lint test ## Everything CI checks (except e2e)
+
+.PHONY: hooks
+hooks: ## Install the git pre-commit hook (generate drift + lint + unit tests)
+	git config core.hooksPath hack/hooks
+	@echo "pre-commit hook installed"
+
+.PHONY: build run
+build: ## Build the operator binary
+	go build -ldflags "-X main.version=$(VERSION)" -o bin/clusterview ./cmd
+run: ## Run the operator locally against the current kubeconfig; UI at http://localhost:8080
 	kubectl apply -f deploy/crd
 	go run ./cmd --leader-elect=false
 
-##@ Deployment
+##@ Container & deployment
 
 .PHONY: docker-build docker-push
 docker-build: ## Build the container image ($(IMG))
-	docker build -t $(IMG) .
+	docker build --build-arg VERSION=$(VERSION) -t $(IMG) .
 docker-push: ## Push the container image ($(IMG))
 	docker push $(IMG)
 
+.PHONY: manifests
+manifests: ## Render a single install manifest for $(IMG) into dist/install.yaml
+	@mkdir -p dist
+	kubectl kustomize deploy | sed 's#image: clusterview:dev#image: $(IMG)#' > dist/install.yaml
+	@echo "wrote dist/install.yaml (image $(IMG))"
+
 .PHONY: deploy undeploy
-deploy: ## Deploy CRD, RBAC, operator and a sample ClusterView, using image $(IMG)
-	kubectl kustomize deploy | sed 's#image: clusterview:dev#image: $(IMG)#' | kubectl apply -f -
-	kubectl -n $(NAMESPACE) rollout status deploy/clusterview --timeout=120s
+deploy: manifests ## Deploy CRD, RBAC, operator and sample ClusterViews using $(IMG)
+	kubectl apply --server-side -f dist/install.yaml
+	# ClusterViews can only be created once the CRD is established.
+	kubectl wait --for=condition=Established crd/clusterviews.clusterview.example.com --timeout=60s
+	kubectl apply -f deploy/samples
+	kubectl -n $(NAMESPACE) rollout status deploy/clusterview --timeout=180s
 undeploy: ## Remove everything deployed by `make deploy`
+	kubectl delete -f deploy/samples --ignore-not-found
 	kubectl delete -k deploy --ignore-not-found
 
-.PHONY: kind-up kind-deploy
-kind-up: ## Create a local multi-node kind cluster
-	kind get clusters | grep -qx $(KIND_CLUSTER) || kind create cluster --name $(KIND_CLUSTER) --config hack/kind.yaml
-kind-deploy: kind-up docker-build ## Build image, load into kind, deploy
+.PHONY: kind-up kind-down kind-deploy e2e
+kind-up: ## Create a local 3-node kind cluster
+	kind get clusters | grep -qx $(KIND_CLUSTER) || kind create cluster --name $(KIND_CLUSTER) --config hack/kind.yaml --wait 120s
+kind-down: ## Delete the kind cluster
+	kind delete cluster --name $(KIND_CLUSTER)
+kind-deploy: kind-up docker-build ## Build image, load it into kind, deploy
 	kind load docker-image $(IMG) --name $(KIND_CLUSTER)
 	$(MAKE) deploy IMG=$(IMG)
+	# kind loads images without re-pulling; restart so a rebuilt :dev image is picked up.
+	kubectl -n $(NAMESPACE) rollout restart deploy/clusterview
+	kubectl -n $(NAMESPACE) rollout status deploy/clusterview --timeout=180s
+e2e: kind-deploy ## Deploy to kind and run the end-to-end smoke test
+	hack/e2e.sh
 
 ##@ Tools
 
@@ -76,3 +112,5 @@ $(CONTROLLER_GEN):
 	GOBIN=$(LOCALBIN) go install sigs.k8s.io/controller-tools/cmd/controller-gen@$(CONTROLLER_TOOLS_VERSION)
 $(SETUP_ENVTEST):
 	GOBIN=$(LOCALBIN) go install sigs.k8s.io/controller-runtime/tools/setup-envtest@release-0.25
+$(GOLANGCI_LINT):
+	GOBIN=$(LOCALBIN) go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION)

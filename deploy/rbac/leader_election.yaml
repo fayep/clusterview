@@ -1,0 +1,28 @@
+# Namespaced permissions for leader election: a single Lease in the operator's namespace,
+# plus Events the election library records about leadership changes.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: clusterview-leader-election
+  namespace: clusterview-system
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "create", "update"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: clusterview-leader-election
+  namespace: clusterview-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: clusterview-leader-election
+subjects:
+  - kind: ServiceAccount
+    name: clusterview
+    namespace: clusterview-system

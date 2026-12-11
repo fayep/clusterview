@@ -1,0 +1,16 @@
+# Optional public exposure. WARNING: the UI has no authentication and can show logs of any pod
+# in the cluster. Prefer `kubectl port-forward`, or restrict loadBalancerSourceRanges.
+apiVersion: v1
+kind: Service
+metadata:
+  name: clusterview-public
+  namespace: clusterview-system
+  labels:
+    app.kubernetes.io/name: clusterview
+spec:
+  type: LoadBalancer
+  # loadBalancerSourceRanges: ["203.0.113.0/24"]
+  selector:
+    app.kubernetes.io/name: clusterview
+  ports:
+    - { name: http, port: 80, targetPort: http }

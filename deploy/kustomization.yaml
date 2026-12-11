@@ -1,0 +1,13 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# Operator install only. ClusterView instances live in samples/ and are applied separately,
+# after the CRD is established (see `make deploy`).
+resources:
+  - namespace.yaml
+  - crd/clusterview.example.com_clusterviews.yaml
+  - rbac/service_account.yaml
+  - rbac/role.yaml
+  - rbac/role_binding.yaml
+  - rbac/leader_election.yaml
+  - manager/deployment.yaml
+  - manager/service.yaml

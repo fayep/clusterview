@@ -29,6 +29,9 @@ import (
 	"github.com/example/clusterview/web"
 )
 
+// version is set at build time via -ldflags.
+var version = "dev"
+
 func main() {
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
@@ -133,6 +136,6 @@ func run() error {
 		return err
 	}
 
-	log.Info("starting manager", "api", apiAddr, "leaderElection", leaderElect)
+	log.Info("starting manager", "version", version, "api", apiAddr, "leaderElection", leaderElect)
 	return mgr.Start(ctx)
 }

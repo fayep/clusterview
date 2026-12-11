@@ -1,0 +1,9 @@
+*
+!go.mod
+!go.sum
+!api/
+!cmd/
+!internal/
+!web/
+**/*_test.go
+internal/cluster/clustertest/

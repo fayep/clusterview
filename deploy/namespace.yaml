@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: clusterview-system
+  labels:
+    app.kubernetes.io/name: clusterview
+    # The operator runs as non-root with a read-only filesystem and no capabilities.
+    pod-security.kubernetes.io/enforce: restricted

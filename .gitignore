@@ -1,3 +1,4 @@
 /bin/
 *.test
 cover.out
+/dist/
