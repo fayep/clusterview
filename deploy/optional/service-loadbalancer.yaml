@@ -1,5 +1,8 @@
-# Optional public exposure. WARNING: the UI has no authentication and can show logs of any pod
-# in the cluster. Prefer `kubectl port-forward`, or restrict loadBalancerSourceRanges.
+# Optional direct public exposure, for short-lived demos only. WARNING: the UI has no
+# authentication and can show logs of any pod in the cluster. ClusterView is intended to be
+# deployed behind an authenticating gateway that routes to the internal `clusterview` Service;
+# use that, or `kubectl port-forward`, for anything longer-lived. If you apply this anyway,
+# set loadBalancerSourceRanges to the networks that may reach it.
 apiVersion: v1
 kind: Service
 metadata:

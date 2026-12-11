@@ -7,6 +7,12 @@ live pod logs.
 
 ![ClusterView UI showing nodes, a selected node's conditions, resources, pods and events](docs/screenshot.png)
 
+> **Intended deployment: behind an authenticating gateway.** The UI and API have no
+> authentication of their own, and anyone who can reach them can read cluster-wide state and
+> the logs of every pod. Expose them only through an authenticating gateway (oauth2-proxy,
+> Pomerium, Cloudflare Access, a cloud identity-aware proxy, …) that admits only people
+> allowed to see that, or use `kubectl port-forward`. See [Security](#security).
+
 - **Operator:** Go, controller-runtime, a cluster-scoped `ClusterView` CRD with a namespace
   filter, a node selector and a refresh interval.
 - **API + UI:** JSON API and a plain HTML/JS UI embedded with `go:embed`. It has live updates
@@ -119,9 +125,16 @@ kubectl -n clusterview-system get svc clusterview-public -w   # wait for EXTERNA
 # → http://<EXTERNAL-IP>/
 ```
 
-> ⚠️ The UI has no authentication and can show logs from any pod in the cluster. Before
-> exposing it publicly, set `loadBalancerSourceRanges` in that file, run the operator with
-> `--enable-pod-logs=false`, or both. See [Security](#security).
+> ⚠️ This exposes the unauthenticated UI directly, including logs from any pod in the
+> cluster. It's meant for short-lived demos only: set `loadBalancerSourceRanges` in that file,
+> consider `--enable-pod-logs=false`, and for anything longer-lived put an authenticating
+> gateway in front instead. See [Security](#security).
+
+**Behind an authenticating gateway (intended for shared access):** keep the `clusterview`
+Service internal (ClusterIP, as deployed) and route to it from the gateway, e.g. an Ingress
+whose authentication is handled by oauth2-proxy or your identity-aware proxy. The gateway must
+pass through long-lived streaming responses (`/api/stream` and followed logs): disable
+response buffering and use read timeouts of several minutes. See [Security](#security).
 
 **Using the UI:**
 - The **View** selector at the top applies a `ClusterView`'s filters to the whole page.
@@ -365,11 +378,23 @@ is released on shutdown for fast handover during rollouts.
 
 ### Security
 
-The UI and API are **unauthenticated**, read-only views of cluster state, including pod logs
-from every namespace. That's appropriate behind `kubectl port-forward`, which uses your own
-kube credentials, and that's the default. For shared access, put it behind an authenticating
-proxy (e.g. oauth2-proxy), restrict `loadBalancerSourceRanges`, or disable logs with
-`--enable-pod-logs=false` (then `pods/log` can also be dropped from the ClusterRole).
+ClusterView is **designed to be deployed behind an authenticating gateway**. The UI and API are
+unauthenticated, read-only views of cluster state, including pod logs from every namespace, and
+the operator's service account can read all of it. So whoever can reach the UI effectively has
+cluster-wide read access to nodes, pods, events and logs.
+
+- **Shared access:** put an authenticating gateway in front (oauth2-proxy, Pomerium,
+  Cloudflare Access, a cloud identity-aware proxy) and restrict it to people who would have
+  that access through `kubectl` anyway. Keep the Service as ClusterIP so the gateway is the
+  only way in.
+- **Individual access:** `kubectl port-forward` (`make port-forward`) needs no gateway, because
+  it requires your own kube credentials with port-forward rights in `clusterview-system`.
+- **Reducing exposure:** `--enable-pod-logs=false` removes the logs endpoint (and `pods/log`
+  can then be dropped from the ClusterRole). `loadBalancerSourceRanges` limits a public
+  LoadBalancer to known networks, but that's network-level only, not authentication.
+
+Built-in authentication is deliberately out of scope (see
+[Limitations](#limitations-and-future-work)).
 
 ## Testing, CI and releases
 
@@ -524,9 +549,10 @@ requesting 1 PiB.
 
 ## Limitations and future work
 
-- **Authentication:** none built in (see [Security](#security)). Next step would be an
-  oauth2-proxy sidecar, or SubjectAccessReview checks so users only see logs they could read
-  with `kubectl`.
+- **Authentication:** none built in; it's intended to run behind an authenticating gateway
+  (see [Security](#security)). A further step would be per-user authorization: forwarding the
+  gateway's user identity and using SubjectAccessReview so each person only sees the
+  namespaces and logs they could read with `kubectl`.
 - **Very large clusters:** `/api/cluster` returns all nodes in one response, and the
   cluster-wide pod cache grows with pod count. For thousands of nodes I'd add pagination and
   consider a metadata-only or namespace-scoped cache per view.
