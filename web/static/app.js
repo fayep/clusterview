@@ -118,6 +118,23 @@ function renderVersion(v) {
 
 // ---------- formatting ----------
 
+// breakable returns text as nodes with line-break opportunities (<wbr>) after "/" and "." and
+// between CamelCase words, so long identifiers like "KubeletHasSufficientMemory" or
+// "doks.kubernetes.io/" wrap at word boundaries instead of overflowing.
+function breakable(text) {
+  const nodes = [];
+  let start = 0;
+  for (let i = 1; i < text.length; i++) {
+    const prev = text[i - 1];
+    if (prev === "/" || prev === "." || (/[a-z0-9]/.test(prev) && /[A-Z]/.test(text[i]))) {
+      nodes.push(text.slice(start, i), document.createElement("wbr"));
+      start = i;
+    }
+  }
+  nodes.push(text.slice(start));
+  return nodes;
+}
+
 function fmtCPU(milli) {
   return milli >= 1000 ? `${(milli / 1000).toFixed(milli % 1000 ? 1 : 0)} cores` : `${milli}m`;
 }
@@ -377,17 +394,20 @@ function renderNodeDetail(events) {
               h("td", {}, d.allocatable.pods ? meter(d.podCount, d.allocatable.pods, String) : d.podCount))))),
       h("div", {},
         h("h3", {}, "Conditions"),
-        h("table", { class: "table" },
+        h("div", { class: "table-wrap" }, h("table", { class: "table" },
           h("thead", {}, h("tr", {}, h("th", {}, "Type"), h("th", {}, "Status"), h("th", {}, "Health"), h("th", {}, "Reason"), h("th", {}, "Since"))),
           h("tbody", {}, d.conditions.map((c) => {
             const health = conditionHealth(c);
+            const slash = c.type.lastIndexOf("/");
             return h("tr", { title: c.message },
-              h("td", {}, c.type),
+              h("td", { class: "wrap" },
+                slash >= 0 ? h("div", { class: "muted small" }, breakable(c.type.slice(0, slash + 1))) : null,
+                breakable(c.type.slice(slash + 1))),
               h("td", { class: "mono" }, c.status),
               h("td", {}, h("span", { class: `badge ${health.cls}` }, health.text)),
-              h("td", {}, c.reason || ""),
+              h("td", { class: "wrap" }, breakable(c.reason || "")),
               h("td", {}, fmtAge(c.lastTransitionTime)));
-          }))))),
+          })))))),
 
     h("h3", {}, `Pods (${d.pods.length})`),
     h("div", { class: "toolbar" },
