@@ -74,11 +74,33 @@ function phaseBar(phases, total) {
 
 // ---------- API ----------
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Delays between retries when the server can't be reached (e.g. while it is being replaced).
+const RETRY_DELAYS_MS = [500, 1000, 2000, 4000];
+
+// api fetches JSON, retrying network failures and 502/503/504 with backoff. Errors carry the
+// HTTP status (0 when the server was unreachable) in err.status.
 async function api(path) {
-  const res = await fetch(path, { headers: { Accept: "application/json" } });
-  const body = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(body.error || `${res.status} ${res.statusText}`);
-  return body;
+  for (let attempt = 0; ; attempt++) {
+    let res;
+    try {
+      res = await fetch(path, { headers: { Accept: "application/json" } });
+    } catch {
+      if (attempt < RETRY_DELAYS_MS.length) {
+        await sleep(RETRY_DELAYS_MS[attempt]);
+        continue;
+      }
+      throw Object.assign(new Error("Can't reach ClusterView. Retrying in the background…"), { status: 0 });
+    }
+    if ([502, 503, 504].includes(res.status) && attempt < RETRY_DELAYS_MS.length) {
+      await sleep(RETRY_DELAYS_MS[attempt]);
+      continue;
+    }
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) throw Object.assign(new Error(body.error || `${res.status} ${res.statusText}`), { status: res.status });
+    return body;
+  }
 }
 const viewQS = () => (state.view ? `?view=${encodeURIComponent(state.view)}` : "");
 
@@ -86,7 +108,8 @@ function showError(err) {
   const el = $("#error");
   if (!err) { el.hidden = true; return; }
   el.hidden = false;
-  el.textContent = `Error: ${err.message || err}`;
+  el.className = err.status === 0 ? "banner notice" : "banner error";
+  el.textContent = err.status === 0 ? err.message : `Error: ${err.message || err}`;
 }
 
 // ---------- URL state ----------
@@ -274,6 +297,7 @@ function restoreFocus(sel) {
 // ---------- pod dialog: details, events, logs ----------
 
 let logAbort = null;
+let reloadLogs = null; // reloads the open pod dialog's logs; null when the dialog is closed
 
 function openPod(p) {
   state.pod = p;
@@ -288,6 +312,7 @@ function openPod(p) {
   const eventsBox = h("div", {}, h("div", { class: "muted" }, "Loading…"));
 
   const load = () => loadLogs(p, containerSel.value, tailSel.value, follow.checked, previous.checked, out);
+  reloadLogs = () => { if (follow.checked) load(); };
   [containerSel, tailSel, follow, previous].forEach((el) => el.addEventListener("change", load));
 
   $("#pod-body").replaceChildren(
@@ -345,12 +370,21 @@ async function loadLogs(p, container, tail, follow, previous, out) {
     }
     if (!out.textContent) out.textContent = "(no log output)";
   } catch (err) {
-    if (err.name !== "AbortError") out.textContent = `Could not load logs: ${err.message}`;
+    if (err.name === "AbortError") return;
+    if (follow && out.textContent) {
+      out.append(`\n— connection lost; following resumes when ClusterView is reachable again —\n`);
+    } else {
+      out.textContent = `Could not load logs: ${err.message}`;
+    }
   }
 }
 
 $("#pod-close").addEventListener("click", () => $("#pod-dialog").close());
-$("#pod-dialog").addEventListener("close", () => { if (logAbort) logAbort.abort(); state.pod = null; });
+$("#pod-dialog").addEventListener("close", () => {
+  if (logAbort) logAbort.abort();
+  reloadLogs = null;
+  state.pod = null;
+});
 
 // ---------- data loading ----------
 
@@ -388,7 +422,11 @@ async function loadNode(withEvents) {
     renderNodeDetail(events);
   } catch (err) {
     if (seq !== nodeSeq) return;
-    // e.g. the node was deleted or is outside the selected view.
+    if (err.status !== 404) {
+      showError(err); // keep the selection: the server may be restarting
+      return;
+    }
+    // The node was deleted or is outside the selected view.
     state.node = "";
     state.detail = null;
     writeHash();
@@ -414,31 +452,68 @@ $("#view").addEventListener("change", (e) => {
 
 // ---------- live updates (SSE) with polling fallback ----------
 
+// Identity of the server build this page was loaded from; set by checkBuild.
+let loadedBuild = null;
+const buildId = (v) => `${v.version} ${v.commit} ${v.buildDate}`;
+
+// checkBuild shows the server version and reloads the page when the server now runs a different
+// build than the one that served this page, so the UI code matches the API.
+async function checkBuild() {
+  const v = await api("/api/version");
+  if (loadedBuild !== null && buildId(v) !== loadedBuild) {
+    showNotice(`ClusterView was updated to ${/^\d/.test(v.version) ? `v${v.version}` : v.version}. Reloading…`);
+    setTimeout(() => location.reload(), 1500);
+    return;
+  }
+  loadedBuild = buildId(v);
+  const el = $("#version");
+  el.textContent = /^\d/.test(v.version) ? `v${v.version}` : v.version;
+  el.title = `commit ${v.commit}, built ${v.buildDate}`;
+}
+
+function showNotice(msg) {
+  const el = $("#error");
+  el.hidden = false;
+  el.className = "banner notice";
+  el.textContent = msg;
+}
+
+let connectedBefore = false;
 function connectLive() {
   const live = $("#live");
   const text = $("#live-text");
   let pending = null;
   const es = new EventSource("/api/stream");
-  es.addEventListener("hello", () => { live.className = "live on"; text.textContent = "live"; });
+  es.addEventListener("hello", () => {
+    live.className = "live on";
+    text.textContent = "live";
+    // A hello after the first one means the stream reconnected, possibly to a new server.
+    if (connectedBefore) {
+      checkBuild().catch(() => {});
+      refresh();
+      if (reloadLogs) reloadLogs();
+    }
+    connectedBefore = true;
+  });
   es.addEventListener("change", () => {
     // Debounced: a burst of change events results in one refresh.
     clearTimeout(pending);
     pending = setTimeout(refresh, 150);
   });
-  es.onerror = () => { live.className = "live off"; text.textContent = "reconnecting…"; };
+  es.onerror = () => {
+    live.className = "live off";
+    text.textContent = "reconnecting…";
+    // EventSource retries by itself unless the response was an error page (e.g. from a proxy
+    // while the server is down); then it closes for good and is recreated here.
+    if (es.readyState === EventSource.CLOSED) setTimeout(connectLive, 3000);
+  };
 }
 // Polls every 15s while the SSE connection is not open.
 setInterval(() => { if ($("#live").className !== "live on") refresh(); }, 15000);
 
 window.addEventListener("hashchange", () => { readHash(); refresh(); });
 
-api("/api/version")
-  .then((v) => {
-    const el = $("#version");
-    el.textContent = /^\d/.test(v.version) ? `v${v.version}` : v.version;
-    el.title = `commit ${v.commit}, built ${v.buildDate}`;
-  })
-  .catch(() => {});
+checkBuild().catch(() => {});
 
 readHash();
 refresh();

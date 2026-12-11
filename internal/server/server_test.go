@@ -206,6 +206,9 @@ func TestViewsAndStatic(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "ui") {
 		t.Errorf("static: %d %q", rec.Code, rec.Body)
 	}
+	if cc := rec.Header().Get("Cache-Control"); cc != "no-cache" {
+		t.Errorf("static Cache-Control = %q, want no-cache", cc)
+	}
 }
 
 func TestStream(t *testing.T) {

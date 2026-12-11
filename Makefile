@@ -15,6 +15,7 @@ VERSION_PKG := github.com/fayep/clusterview/internal/version
 LDFLAGS := -X $(VERSION_PKG).Version=$(VERSION) -X $(VERSION_PKG).Commit=$(COMMIT) -X $(VERSION_PKG).BuildDate=$(BUILD_DATE)
 KIND_CLUSTER ?= clusterview
 NAMESPACE ?= clusterview-system
+PORT ?= 8080
 
 LOCALBIN ?= $(CURDIR)/bin
 KIND ?= $(LOCALBIN)/kind
@@ -153,6 +154,10 @@ manifests: ## Render a single install manifest for $(IMG) / $(VERSION) into dist
 		| sed -e 's#image: clusterview:dev#image: $(IMG)#' -e 's#app.kubernetes.io/version: dev#app.kubernetes.io/version: "$(VERSION)"#' \
 		> dist/install.yaml
 	@echo "wrote dist/install.yaml (image $(IMG))"
+
+.PHONY: port-forward
+port-forward: ## Forward http://localhost:$(PORT) to the UI, reconnecting across pod restarts (PORT=8080)
+	KUBECTL=$(KUBECTL) NAMESPACE=$(NAMESPACE) hack/port-forward.sh $(PORT)
 
 .PHONY: deploy undeploy
 # ClusterViews (samples) can only be created after the CRD is Established.

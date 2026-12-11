@@ -95,9 +95,15 @@ To remove everything: `make undeploy`.
 **Port-forward (recommended):**
 
 ```sh
+make port-forward            # → http://localhost:8080 (PORT=9090 to change)
+# or, without the repo:
 kubectl -n clusterview-system port-forward svc/clusterview 8080:80
-# → http://localhost:8080
 ```
+
+`kubectl port-forward` attaches to one pod and exits when that pod is replaced (a restart or
+an upgrade). `make port-forward` (`hack/port-forward.sh`) reconnects by itself. The page rides
+out short outages: requests are retried and the live stream reconnects. When it reconnects
+to a different build of the operator, it reloads itself so the UI matches the new version.
 
 **Public LoadBalancer:**
 
