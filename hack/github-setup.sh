@@ -15,11 +15,12 @@ repo=${1:-$(gh repo view --json nameWithOwner --jq .nameWithOwner)}
 echo "Configuring $repo"
 
 # Check run names of the jobs in .github/workflows/checks.yml as called from ci.yml
-# (job id "checks"). Keep in sync with those files.
+# (job id "checks"), and ci.yml's own "Commit messages" job. Keep in sync with those files.
 checks=(
   "checks / Generate, lint, test"
   "checks / Fuzz"
   "checks / Build image and e2e on kind"
+  "Commit messages"
 )
 github_actions_app_id=15368
 

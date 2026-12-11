@@ -15,9 +15,6 @@ on:
       previous:
         type: string
         default: ""
-      bump:
-        type: string
-        default: ""
       branch:
         type: string
         default: ""
@@ -122,7 +119,6 @@ jobs:
           VERSION: ${{ steps.v.outputs.version }}
           TAG: ${{ steps.v.outputs.tag }}
           PREVIOUS: ${{ steps.v.outputs.previous }}
-          BUMP: ${{ inputs.bump }}
           SOURCE_BRANCH: ${{ inputs.branch }}
           PR_NUMBER: ${{ inputs.pr }}
         run: |

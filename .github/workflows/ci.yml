@@ -1,8 +1,8 @@
 name: CI
 
 # Runs the full checks on every pull request (and in the merge queue, if enabled). The check
-# runs are named "<job id below> / <job name in checks.yml>"; hack/github-setup.sh makes them
-# required on main and must be updated if either name changes.
+# runs are named "<job id below> / <job name in checks.yml>", plus "Commit messages";
+# hack/github-setup.sh makes them required on main and must be updated if a name changes.
 on:
   pull_request:
   merge_group:
@@ -17,3 +17,18 @@ concurrency:
 jobs:
   checks:
     uses: ./.github/workflows/checks.yml
+
+  # Required on main (hack/github-setup.sh): every commit a pull request adds must be a
+  # Conventional Commit, because the release version and notes are derived from them.
+  commits:
+    name: Commit messages
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Conventional Commits
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
+        run: hack/check-commits.sh "$BASE..$HEAD"
