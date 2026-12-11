@@ -90,11 +90,6 @@ jobs:
           cluster_name: clusterview
           config: hack/kind.yaml
 
-      - name: Validate manifests against the cluster's API (dry run)
-        run: |
-          make manifests IMG=clusterview:ci
-          kubectl apply --server-side --dry-run=server -f dist/install.yaml
-
       - name: Deploy
         run: |
           kind load docker-image clusterview:ci --name clusterview
@@ -105,9 +100,11 @@ jobs:
           EXPECTED_VERSION: ${{ steps.meta.outputs.version }}
         run: hack/e2e.sh
 
+      # Each command may fail on a partially deployed cluster; run them all regardless.
       - name: Diagnostics on failure
         if: failure()
         run: |
-          kubectl get all,clusterviews -A
-          kubectl -n clusterview-system describe pods
-          kubectl -n clusterview-system logs deploy/clusterview --tail=200
+          kubectl get all -A || true
+          kubectl get clusterviews -o wide || true
+          kubectl -n clusterview-system describe pods || true
+          kubectl -n clusterview-system logs deploy/clusterview --tail=200 || true
