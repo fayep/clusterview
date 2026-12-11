@@ -13,9 +13,9 @@ live pod logs.
   over SSE, click-through from node to pods, pod events and streaming pod logs.
 - **Deployment:** distroless image, Kustomize manifests, least-privilege RBAC that's
   generated from code and asserted in e2e.
-- **Automation:** every branch push is tested merged with main and, if green, merged and
-  released automatically with a semver tag derived from the branch prefix (`feature/` →
-  minor, `breaking/` → major, else patch). Releases ship signed multi-arch images with
+- **Automation:** every pull request runs lint, unit, envtest, fuzz and kind e2e checks. Every
+  merged pull request is released with a semver tag derived from its branch prefix
+  (`feature/` → minor, `breaking/` → major, else patch), as a signed multi-arch image with
   summarized notes.
 
 ---
@@ -80,7 +80,7 @@ kubectl wait --for=condition=Established crd/clusterviews.clusterview.example.co
 kubectl apply -f deploy/samples/
 ```
 
-**From a release:** each release (see [the pipeline](#branch--main--release-pipeline))
+**From a release:** each release (see [the pipeline](#pull-request--main--release-pipeline))
 attaches an `install.yaml` that's pinned to the signed image digest, plus the samples:
 
 ```sh
@@ -147,9 +147,8 @@ web/static/            UI (HTML/CSS/JS, embedded into the binary)
 deploy/                CRD, RBAC, Deployment, Service, samples, optional LoadBalancer
 internal/version/      build metadata set via -ldflags (version, commit, date)
 hack/                  kind config, e2e smoke test, no-cluster dev env, git hooks,
-                       release scripts (next-version, release-notes, prepare-merge) + tests
-.github/workflows/     merge-to-main, checks, ci (PRs), tag-release, release
-.github/actions/       prepare-merge (reproducible merge checkout)
+                       release scripts (next-version, release-notes) + tests
+.github/workflows/     ci (PRs) → checks; tag-release (on PR merge) → release
 ```
 
 ## The ClusterView resource
@@ -365,30 +364,28 @@ proxy (e.g. oauth2-proxy), restrict `loadBalancerSourceRanges`, or disable logs 
 | Fake client | HTTP handlers (status codes, filtering, events sorting, logs, SSE); reconciler status-write policy (no-op skips, heartbeat, invalid spec) with an injectable clock | `internal/server`, `internal/controller` |
 | envtest | Real API server: watches drive updates (refreshInterval 1h, so the resync can't explain them), node readiness flips, pod deletion, namespace/selector views, CRD CEL validation and defaulting | `internal/controller/envtest_test.go` |
 | e2e (kind) | Image builds and deploys; status matches `kubectl`; reaction to a new pod via watch; RBAC allow/deny matrix; every API endpoint including logs and SSE; UI served | `hack/e2e.sh` |
-| Release scripts | Version bump rules, first release 0.1.0, semver ordering, idempotent re-runs, release-notes grouping, reproducible merge commits, merge-conflict handling (38 checks in throwaway git repos) | `hack/release-scripts_test.sh` |
+| Release scripts | Version bump rules, first release 0.1.0, semver ordering, idempotent re-runs, PR branch override for squash/rebase merges, release-notes grouping and PR links (42 checks in throwaway git repos) | `hack/release-scripts_test.sh` |
 | Fuzz | `FuzzBuild`: random clusters (quantities, phases, restarts, unscheduled and dangling pods) must keep the aggregation invariants (values within caps, counts add up, filter doesn't change node requests). `FuzzHandler`: arbitrary paths and queries never panic or produce a 5xx, and `/api/` errors are always JSON. Runs 30s per target in CI; failing inputs are uploaded and, once committed under `testdata/fuzz/`, replayed by every `go test` | `internal/cluster`, `internal/server` |
 
-### Branch → main → release pipeline
+### Pull request → main → release pipeline
 
 ```
- push to any branch
-   └─ merge-to-main.yml
-        plan     : base = current main; skip if the branch is already in main
-        checks   : checks.yml on the merge of branch into main
-                   ├─ verify: generated-file drift, lint, unit + envtest + script tests
-                   └─ e2e:    build image, deploy to kind, hack/e2e.sh
-        merge    : recreate the same merge commit (same SHA), push it to main (no force)
-        release  : tag-release.yml
-                     tag     : next semver from the branch prefix, push annotated tag
-                     release : release.yml (image, signature, notes, GitHub release)
+ pull request (opened / updated)
+   └─ ci.yml → checks.yml, on GitHub's merge of the PR into main
+        ├─ verify: generated-file drift, lint, unit + envtest + script tests
+        ├─ fuzz:   30s per fuzz target
+        └─ e2e:    build image, deploy to kind, hack/e2e.sh
+
+ pull request merged into main (by a person, or by GitHub auto-merge / merge queue)
+   └─ tag-release.yml
+        tag     : next semver from the PR's head branch, annotated tag on the merge commit
+        release : release.yml: make verify on that commit, image, signature, notes, GitHub release
 ```
 
-**The merge is tested exactly as it lands.** `hack/prepare-merge.sh` creates the merge commit
-with fixed identity, timestamps and message, so every job reproduces the same SHA. The merge
-job refuses to push anything other than the SHA that passed, and pushes without force. If main
-moved while the branch was being tested, the push is rejected and the run fails rather than
-landing an untested combination. Re-run it, or push again, to test against the new main. A
-branch that doesn't merge cleanly fails with a clear message. Merges into main are serialized.
+Nothing is merged automatically by these workflows; merging stays a pull request decision. To
+make passing checks a precondition, add the three Checks jobs as required status checks in a
+branch protection rule (or ruleset) for `main`. GitHub's own "auto-merge" option and the merge
+queue (`merge_group` is already handled by `ci.yml`) work with this unchanged.
 
 **Versioning** (`hack/next-version.sh`, [semver](https://semver.org)):
 
@@ -396,12 +393,15 @@ branch that doesn't merge cleanly fails with a clear message. Merges into main a
 |---|---|---|
 | `breaking/*` | major | 0.4.2 → 1.0.0 |
 | `feature/*` | minor | 0.4.2 → 0.5.0 |
-| anything else, or a direct commit to main | patch | 0.4.2 → 0.4.3 |
+| anything else | patch | 0.4.2 → 0.4.3 |
 
-The first release is **0.1.0**. The branch is read from the `Source-Branch:` trailer that the
-merge commit carries; GitHub's "Merge pull request … from owner/feature/x" and
-`Merge branch '…'` subjects also work. Tagging is idempotent: an already-tagged commit is
-skipped. Run `make version` to see what the current checkout would be released as.
+The first release is **0.1.0**. The branch is the merged pull request's head branch, so the
+bump is the same for merge, squash and rebase merges. A manual run of *Tag release*
+(`workflow_dispatch`) releases the current `main` instead, reading the branch from a "Merge pull
+request … from owner/feature/x" subject if there is one (otherwise patch). Tagging is
+idempotent: an already-tagged commit is skipped. Run `make version` to see what the current
+checkout would be released as. Direct pushes to `main` aren't released automatically; use
+branch protection to require pull requests.
 
 **One version, everywhere.** `internal/version` holds `Version`, `Commit` and `BuildDate`,
 set at link time with `-ldflags -X`:
@@ -428,26 +428,22 @@ version the image was built with.
   have a headline for the bump type, a one-line summary ("4 commits from 1 merged branch: 1
   addition, 2 fixes, …" plus diff stats), Breaking / Added / Fixed / Changed sections, the
   merged branches, install commands, the image digest and a compare link.
-- Commits that didn't come through merge-to-main (manual tags, direct pushes to main) re-run
-  `make verify` first, so nothing gets published without passing the gate.
-
-**Pull requests** (`ci.yml`) run the same `checks.yml` without merging. That's the path for
-forks and for Dependabot, whose `dependabot/**` branches are excluded from auto-merge so
-updates get human review.
+- Runs `make verify` on the tagged commit first, because `main` may have moved since the pull
+  request's checks ran, so nothing is published without passing the gate. (Enable "Require
+  branches to be up to date" or the merge queue if you also want e2e to have run against the
+  exact merge commit.)
+- The notes name the pull request's branch and link the pull request.
 
 **Repository settings this needs:**
 - *Settings → Actions → General → Workflow permissions:* "Read and write". GitHub Actions also
   needs permission to create releases and push to GHCR.
-- *Branch protection on `main`:* allow GitHub Actions to push, or the merge job is rejected.
-  Pushes that bypass the pipeline are still verified before release.
-- *Optional `MERGE_TOKEN` secret:* the built-in `GITHUB_TOKEN` can't push commits that change
-  `.github/workflows/`. To auto-merge such branches, add a fine-grained PAT or GitHub App
-  token with *contents* and *workflows* write access. Without it, merge those branches
-  yourself; the push to main still triggers tagging and release.
-- Pushes with `GITHUB_TOKEN` don't trigger other workflows. That's why tagging and releasing
-  are chained as reusable workflows rather than relying on the push to main. With a
-  `MERGE_TOKEN` both paths run, and the idempotent, serialized tag job makes the second a
-  no-op.
+- *Branch protection or a ruleset on `main`:* require pull requests, and require the Checks
+  jobs to pass. Optionally enable "Allow auto-merge" so a PR merges itself once green.
+- Tags pushed with `GITHUB_TOKEN` don't trigger workflows, so *Tag release* calls the release
+  workflow directly rather than relying on the tag push.
+- *Tag release* uses `pull_request_target` so it can tag merges of PRs from forks too. It only
+  ever checks out the merge commit on `main` (already-merged code) and treats the head branch
+  name as data.
 
 Dependabot keeps Go modules, actions and the base image current.
 

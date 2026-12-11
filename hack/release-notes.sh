@@ -5,7 +5,9 @@
 #
 # Commits are grouped by intent from their subject line (Added / Fixed / Changed), merge
 # commits are summarized as "merged branches", and a one-paragraph summary leads the notes.
-# Env: GITHUB_REPOSITORY (owner/repo) enables compare and install links.
+# Env: GITHUB_REPOSITORY (owner/repo) enables compare, install and pull request links.
+#      BUMP (major|minor|patch), SOURCE_BRANCH and PR_NUMBER, when set, describe the merged pull
+#      request; otherwise the bump and branches are derived from merge commits in the range.
 set -euo pipefail
 
 tag=${1:?usage: release-notes.sh TAG [PREVIOUS] [IMAGE_REF]}
@@ -22,8 +24,12 @@ range=$tag
 subjects=() branches=()
 while IFS= read -r line; do [[ -n "$line" ]] && subjects+=("$line"); done \
   < <(git log --no-merges --reverse --format='%s' "$range")
-while IFS= read -r line; do [[ -n "${line//[[:space:]]/}" ]] && branches+=("$line"); done \
-  < <(git log --merges --reverse --format='%(trailers:key=Source-Branch,valueonly,separator=)' "$range")
+# shellcheck source=hack/next-version.sh
+source "$(dirname "$0")/next-version.sh"   # for source_branch
+while IFS= read -r c; do
+  b=$(source_branch "$c")
+  [[ -n "$b" ]] && branches+=("$b")
+done < <(git log --merges --reverse --format=%H "$range")
 
 added=() fixed=() changed=() breaking=()
 for s in ${subjects[@]+"${subjects[@]}"}; do
@@ -39,8 +45,12 @@ for s in ${subjects[@]+"${subjects[@]}"}; do
   fi
 done
 
-kind="patch"
-for b in ${branches[@]+"${branches[@]}"}; do
+kind=${BUMP:-}
+if [[ -n "${SOURCE_BRANCH:-}" ]]; then
+  branches=("$SOURCE_BRANCH")
+fi
+[[ -n "$kind" ]] || kind="patch"
+[[ -n "${BUMP:-}" ]] || for b in ${branches[@]+"${branches[@]}"}; do
   case "$b" in
     breaking/*) kind="major" ;;
     feature/*) [[ "$kind" == patch ]] && kind="minor" ;;
@@ -96,6 +106,9 @@ fi
   if ((${#branches[@]})); then
     echo "### Merged branches"
     for b in ${branches[@]+"${branches[@]}"}; do echo "- \`$b\`"; done
+    if [[ -n "${PR_NUMBER:-}" && -n "$repo" ]]; then
+      echo "- Pull request: https://github.com/$repo/pull/$PR_NUMBER"
+    fi
     echo
   fi
 

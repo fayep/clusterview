@@ -3,7 +3,8 @@ name: Release
 # Publishes a release for a semver tag: a multi-arch image whose binary reports that version
 # (internal/version, set via -ldflags), signed with cosign, plus a GitHub release with
 # summarized notes (hack/release-notes.sh) and a digest-pinned install manifest.
-# Normally called by tag-release; pushing a vX.Y.Z tag by hand also works.
+# Normally called by tag-release; pushing a vX.Y.Z tag by hand also works. Every release first
+# passes `make verify` on the tagged commit itself.
 on:
   workflow_call:
     inputs:
@@ -13,9 +14,15 @@ on:
       previous:
         type: string
         default: ""
-      verified:
-        type: boolean
-        default: false
+      bump:
+        type: string
+        default: ""
+      branch:
+        type: string
+        default: ""
+      pr:
+        type: string
+        default: ""
   push:
     tags: ["v[0-9]+.[0-9]+.[0-9]+"]
 
@@ -62,10 +69,7 @@ jobs:
         with:
           go-version-file: go.mod
 
-      # Commits arriving via merge-to-main were already fully tested; anything else (a manual
-      # tag, a direct push to main) must pass the same gate before it is published.
-      - name: Verify
-        if: ${{ !inputs.verified }}
+      - name: Verify the tagged commit
         run: make verify
 
       - uses: docker/setup-buildx-action@v3
@@ -117,6 +121,9 @@ jobs:
           VERSION: ${{ steps.v.outputs.version }}
           TAG: ${{ steps.v.outputs.tag }}
           PREVIOUS: ${{ steps.v.outputs.previous }}
+          BUMP: ${{ inputs.bump }}
+          SOURCE_BRANCH: ${{ inputs.branch }}
+          PR_NUMBER: ${{ inputs.pr }}
         run: |
           set -euo pipefail
           make manifests IMG="$IMG" VERSION="$VERSION"

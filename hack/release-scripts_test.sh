@@ -33,13 +33,9 @@ git init -q -b main
 git config user.email ci@example.com
 git config user.name ci
 commit() { git commit -q --allow-empty "$@"; }
-merge_from() { # branch [trailer]
+merge_from() { # branch [subject]
   git checkout -q -b "$1"; commit -m "work on $1"; git checkout -q main
-  if [[ "${2:-trailer}" == trailer ]]; then
-    git merge -q --no-ff "$1" -m "Merge branch '$1'" -m "Source-Branch: $1"
-  else
-    git merge -q --no-ff "$1" -m "$2"
-  fi
+  git merge -q --no-ff "$1" -m "${2:-Merge pull request #1 from someone/$1}"
 }
 
 commit -m "initial"
@@ -74,8 +70,8 @@ merge_from feature/pr "Merge pull request #12 from someone/feature/pr"
 check "GitHub PR merge subject" "$(main | field bump)" "minor"
 git tag v1.1.0
 
-merge_from breaking/old-style "Merge branch 'breaking/old-style'"
-check "merge subject without trailer" "$(main | field bump)" "major"
+merge_from breaking/local "Merge branch 'breaking/local'"
+check "local git merge subject" "$(main | field bump)" "major"
 
 git tag v1.10.0 HEAD~1 2>/dev/null || true
 git tag v1.9.0-rc.1
@@ -89,7 +85,7 @@ commit -m "Fix crash on empty cluster"
 commit -m "Refactor reader"
 commit -m "Remove v1alpha1 field, BREAKING for clients"
 git checkout -q main
-git merge -q --no-ff feature/notes -m "Merge branch 'feature/notes'" -m "Source-Branch: feature/notes"
+git merge -q --no-ff feature/notes -m "Merge pull request #7 from someone/feature/notes"
 git tag v1.12.0
 notes=$(GITHUB_REPOSITORY=o/r "$HACK/release-notes.sh" v1.12.0 v1.11.0 img@sha256:x)
 has() { grep -qF -- "$2" <<<"$notes" && check "$1" yes yes || check "$1" "missing: $2" yes; }
@@ -107,31 +103,27 @@ has "image" "img@sha256:x"
 first=$("$HACK/release-notes.sh" v0.1.0)
 grep -q "First release" <<<"$first" && check "initial release headline" yes yes || check "initial release headline" no yes
 
-echo "integration: reproducible merge (hack/prepare-merge.sh)"
+echo "integration: pull request merges (--branch)"
 git checkout -q main
-git checkout -q -b feature/merge-me
-commit -m "branch work"
-git checkout -q main
-commit -m "main moved on"
-base=$(git rev-parse main) head=$(git rev-parse feature/merge-me)
-sleep 1  # a different wall-clock second must not change the result
-sha1=$("$HACK/prepare-merge.sh" "$base" "$head" feature/merge-me)
-clone=$(mktemp -d)
-git clone -q "$repo" "$clone"
-sha2=$(cd "$clone" && git checkout -q "$head" 2>/dev/null; "$HACK/prepare-merge.sh" "$base" "$head" feature/merge-me)
-rm -rf "$clone"
-check "same merge SHA in separate clones" "$sha2" "$sha1"
-check "merge parents are main then branch" "$(git log -1 --format=%P "$sha1")" "$base $head"
-check "trailer drives the bump" "$(main "$sha1" | field bump)" "minor"
-git checkout -q main
-git checkout -q -b fix/conflict; echo a > f; git add f; commit -m "a"
-git checkout -q main; echo b > f; git add f; commit -m "b"
-if "$HACK/prepare-merge.sh" "$(git rev-parse main)" "$(git rev-parse fix/conflict)" fix/conflict >/dev/null 2>&1; then
-  check "conflicting merge fails" "succeeded" "failed"
-else
-  check "conflicting merge fails" "failed" "failed"
-fi
-check "conflict leaves a clean tree" "$(git status --porcelain | wc -l | tr -d ' ')" "0"
+git tag v2.0.0
+commit -m "Add widget (#41)"   # a squash merge: no branch name in the commit
+check "squash merge without --branch -> patch" "$(main | field bump)" "patch"
+out=$(main --branch feature/widget)
+check "--branch feature/ -> minor" "$(field tag <<<"$out")" "v2.1.0"
+check "--branch reported" "$(field branch <<<"$out")" "feature/widget"
+check "--branch breaking/ -> major" "$(main --branch breaking/api HEAD | field tag)" "v3.0.0"
+check "--branch overrides the commit subject" \
+  "$(git commit -q --allow-empty -m "Merge pull request #9 from someone/feature/y" && main --branch fix/z | field bump)" "patch"
+git tag v2.0.1
+
+echo "integration: release notes for a merged pull request"
+commit -m "Add exporter (#42)"
+git tag v2.1.0
+notes=$(GITHUB_REPOSITORY=o/r BUMP=minor SOURCE_BRANCH=feature/exporter PR_NUMBER=42 "$HACK/release-notes.sh" v2.1.0 v2.0.1)
+has "PR bump headline" "Minor release"
+has "PR branch listed" '- `feature/exporter`'
+has "PR link" "https://github.com/o/r/pull/42"
+has "squash commit listed" "- Add exporter (#42)"
 
 echo
 if ((failures)); then echo "$failures failure(s)"; exit 1; fi

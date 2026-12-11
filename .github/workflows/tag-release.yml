@@ -1,55 +1,65 @@
 name: Tag release
 
-# Runs for every new commit on main: computes the next semver from the merged branch's prefix
-# (breaking/ -> major, feature/ -> minor, else patch; first release 0.1.0; see
-# hack/next-version.sh), pushes the tag and publishes the release. Idempotent: a commit that is
-# already tagged is skipped, so it is safe if both the push trigger and merge-to-main invoke it.
+# Runs when a pull request is merged into main: computes the next semver from the pull
+# request's head branch (breaking/ -> major, feature/ -> minor, else patch; first release
+# 0.1.0; see hack/next-version.sh), tags the merge commit and publishes the release.
+# workflow_dispatch releases the current main HEAD instead, taking the branch from its commit
+# message (patch if there is none). A commit that is already tagged is skipped.
+#
+# pull_request_target (not pull_request) is used so that the token can push tags for pull
+# requests from forks too. This is safe only while the workflow runs nothing from the pull
+# request's head: it checks out the merge commit on main, i.e. already-merged code, and treats
+# the head branch name purely as data. Do not check out or run the head ref here.
 on:
-  push:
+  pull_request_target:
+    types: [closed]
     branches: [main]
-  workflow_call:
-    inputs:
-      sha:
-        type: string
-        required: true
-      verified:
-        description: The commit already passed the full checks (skip re-running them).
-        type: boolean
-        default: false
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   tag:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.merged == true
     runs-on: ubuntu-latest
-    # Serialized, because concurrent runs would compute the same next version. Must stay
-    # job-level: workflow-level concurrency doesn't apply when called as a reusable workflow.
+    permissions:
+      contents: write
+    # Serialized, because concurrent runs would compute the same next version.
     concurrency:
       group: tag-release
       cancel-in-progress: false
-    permissions:
-      contents: write
     outputs:
       tag: ${{ steps.next.outputs.tag }}
       previous: ${{ steps.next.outputs.previous }}
+      bump: ${{ steps.next.outputs.bump }}
+      branch: ${{ steps.next.outputs.branch }}
       created: ${{ steps.push.outputs.created }}
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ inputs.sha || github.sha }}
+          ref: ${{ github.event.pull_request.merge_commit_sha || github.sha }}
           fetch-depth: 0
+          persist-credentials: true
       - id: next
         env:
-          SHA: ${{ inputs.sha || github.sha }}
+          SHA: ${{ github.event.pull_request.merge_commit_sha || github.sha }}
+          HEAD_BRANCH: ${{ github.event.pull_request.head.ref }}
         run: |
-          hack/next-version.sh "$SHA" | tee -a "$GITHUB_OUTPUT"
+          set -euo pipefail
+          if [[ -n "$HEAD_BRANCH" ]]; then
+            [[ "$HEAD_BRANCH" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "::error::unsupported branch name"; exit 1; }
+            hack/next-version.sh --branch "$HEAD_BRANCH" "$SHA" | tee -a "$GITHUB_OUTPUT"
+          else
+            hack/next-version.sh "$SHA" | tee -a "$GITHUB_OUTPUT"
+          fi
       - id: push
         env:
-          SHA: ${{ inputs.sha || github.sha }}
+          SHA: ${{ github.event.pull_request.merge_commit_sha || github.sha }}
           TAG: ${{ steps.next.outputs.tag }}
           BUMP: ${{ steps.next.outputs.bump }}
           BRANCH: ${{ steps.next.outputs.branch }}
+          PR: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
           if [[ "$BUMP" == none ]]; then
@@ -59,11 +69,12 @@ jobs:
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -a "$TAG" -m "Release $TAG (${BUMP} bump from ${BRANCH:-direct commit})" "$SHA"
+          git tag -a "$TAG" -m "Release $TAG (${BUMP} bump from ${BRANCH:-main}${PR:+, #$PR})" "$SHA"
           git push origin "$TAG"
           echo "created=true" >> "$GITHUB_OUTPUT"
-          echo "Tagged \`$SHA\` as **$TAG** ($BUMP bump, from \`${BRANCH:-direct commit}\`)." >> "$GITHUB_STEP_SUMMARY"
+          echo "Tagged \`$SHA\` as **$TAG** ($BUMP bump from \`${BRANCH:-main}\`${PR:+, #$PR})." >> "$GITHUB_STEP_SUMMARY"
 
+  # Tags pushed with GITHUB_TOKEN don't trigger workflows, so the release is called directly.
   release:
     needs: tag
     if: needs.tag.outputs.created == 'true'
@@ -71,7 +82,9 @@ jobs:
     with:
       tag: ${{ needs.tag.outputs.tag }}
       previous: ${{ needs.tag.outputs.previous }}
-      verified: ${{ inputs.verified || false }}
+      bump: ${{ needs.tag.outputs.bump }}
+      branch: ${{ needs.tag.outputs.branch }}
+      pr: ${{ github.event.pull_request.number && format('{0}', github.event.pull_request.number) || '' }}
     permissions:
       contents: write
       packages: write

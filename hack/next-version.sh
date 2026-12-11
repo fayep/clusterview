@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Computes the next release version for a commit on main.
 #
-#   hack/next-version.sh [COMMIT]     (default: HEAD)
+#   hack/next-version.sh [--branch BRANCH] [COMMIT]     (COMMIT defaults to HEAD)
 #
 # Prints KEY=VALUE lines (suitable for $GITHUB_OUTPUT):
 #   version=0.2.0  tag=v0.2.0  previous=v0.1.3  bump=minor  branch=feature/foo
@@ -10,9 +10,10 @@
 #   - No existing vX.Y.Z tag: the first release is 0.1.0.
 #   - The bump comes from the branch that was merged into main:
 #       breaking/*  -> major     feature/*  -> minor     anything else -> patch
-#   - The branch is read from the commit's "Source-Branch:" trailer (written by the
-#     merge-to-main workflow), falling back to "Merge branch '<b>'" or
-#     "Merge pull request #N from <owner>/<b>" subjects. A direct commit is a patch.
+#   - The branch is --branch if given (the tag-release workflow passes the merged pull
+#     request's head branch, which works for merge, squash and rebase merges). Otherwise it is
+#     read from COMMIT's "Merge pull request #N from <owner>/<b>" or "Merge branch '<b>'"
+#     subject. No branch means a patch.
 #   - If COMMIT already carries a release tag, that tag is reported with bump=none so reruns
 #     are idempotent.
 set -euo pipefail
@@ -27,9 +28,7 @@ latest_tag() {
 
 # source_branch COMMIT: the merged branch name, or empty for a direct commit.
 source_branch() {
-  local commit=$1 b msg
-  b=$(git log -1 --format='%(trailers:key=Source-Branch,valueonly,separator=)' "$commit" | tr -d '[:space:]')
-  if [[ -n "$b" ]]; then echo "$b"; return; fi
+  local commit=$1 msg
   msg=$(git log -1 --format=%s "$commit")
   if [[ "$msg" =~ ^Merge\ branch\ \'([^\']+)\' ]]; then echo "${BASH_REMATCH[1]}"; return; fi
   if [[ "$msg" =~ ^Merge\ pull\ request\ \#[0-9]+\ from\ [^/]+/(.+)$ ]]; then echo "${BASH_REMATCH[1]}"; return; fi
@@ -58,11 +57,16 @@ bump() {
 }
 
 main() {
-  local commit=${1:-HEAD} existing prev branch kind version
-  commit=$(git rev-parse --verify "${commit}^{commit}")
+  local branch="" have_branch=false commit existing prev kind version
+  if [[ "${1:-}" == "--branch" ]]; then
+    branch=${2:?--branch needs a value}
+    have_branch=true
+    shift 2
+  fi
+  commit=$(git rev-parse --verify "${1:-HEAD}^{commit}")
 
   existing=$(git tag --points-at "$commit" --list 'v*' | grep -E "$SEMVER_TAG_RE" | head -n1 || true)
-  branch=$(source_branch "$commit")
+  $have_branch || branch=$(source_branch "$commit")
   if [[ -n "$existing" ]]; then
     printf 'version=%s\ntag=%s\nprevious=%s\nbump=none\nbranch=%s\n' "${existing#v}" "$existing" "$existing" "$branch"
     return

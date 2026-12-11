@@ -1,15 +1,17 @@
 name: CI
 
-# Pull requests (e.g. from forks or Dependabot) get the same checks without being merged
-# automatically. Branch pushes in this repo go through merge-to-main instead.
+# Runs the full checks on every pull request (and in the merge queue, if enabled). Make the
+# jobs "Checks / Generate, lint, test", "Checks / Fuzz" and "Checks / Build image and e2e on
+# kind" required status checks on main so that only passing pull requests can be merged.
 on:
   pull_request:
+  merge_group:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:

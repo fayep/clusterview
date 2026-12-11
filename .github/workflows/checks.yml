@@ -1,23 +1,9 @@
 name: Checks
 
-# Reusable: every test gate in one place. Called by merge-to-main (on the merged tree) and by
-# ci (pull requests). Give base-sha to test the merge of head-sha into base-sha.
+# Reusable: every test gate in one place, run against the checked-out ref. For pull requests
+# that ref is GitHub's merge of the PR into its base branch.
 on:
   workflow_call:
-    inputs:
-      head-sha:
-        type: string
-        default: ""
-      base-sha:
-        type: string
-        default: ""
-      branch:
-        type: string
-        default: ""
-    outputs:
-      tested-sha:
-        description: The exact commit that passed all checks.
-        value: ${{ jobs.verify.outputs.sha }}
 
 permissions:
   contents: read
@@ -26,19 +12,10 @@ jobs:
   verify:
     name: Generate, lint, test
     runs-on: ubuntu-latest
-    outputs:
-      sha: ${{ steps.src.outputs.sha }}
     steps:
-      - name: Fetch local actions
-        uses: actions/checkout@v5
+      - uses: actions/checkout@v5
         with:
-          sparse-checkout: .github/actions
-      - id: src
-        uses: ./.github/actions/prepare-merge
-        with:
-          head-sha: ${{ inputs.head-sha || github.sha }}
-          base-sha: ${{ inputs.base-sha }}
-          branch: ${{ inputs.branch }}
+          fetch-depth: 0   # tags are needed for `git describe` versions
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
@@ -60,15 +37,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: verify
     steps:
-      - name: Fetch local actions
-        uses: actions/checkout@v5
-        with:
-          sparse-checkout: .github/actions
-      - uses: ./.github/actions/prepare-merge
-        with:
-          head-sha: ${{ inputs.head-sha || github.sha }}
-          base-sha: ${{ inputs.base-sha }}
-          branch: ${{ inputs.branch }}
+      - uses: actions/checkout@v5
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
@@ -87,23 +56,9 @@ jobs:
     runs-on: ubuntu-latest
     needs: verify
     steps:
-      - name: Fetch local actions
-        uses: actions/checkout@v5
+      - uses: actions/checkout@v5
         with:
-          sparse-checkout: .github/actions
-      - id: src
-        uses: ./.github/actions/prepare-merge
-        with:
-          head-sha: ${{ inputs.head-sha || github.sha }}
-          base-sha: ${{ inputs.base-sha }}
-          branch: ${{ inputs.branch }}
-
-      - name: Same commit as the verify job
-        env:
-          GOT: ${{ steps.src.outputs.sha }}
-          WANT: ${{ needs.verify.outputs.sha }}
-        run: '[[ "$GOT" == "$WANT" ]] || { echo "::error::merge not reproducible: $GOT != $WANT"; exit 1; }'
-
+          fetch-depth: 0
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
@@ -113,6 +68,7 @@ jobs:
         name: Build metadata
         run: |
           echo "version=$(make -s print-version)" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           echo "date=$(TZ=UTC git log -1 --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd)" >> "$GITHUB_OUTPUT"
 
       - name: Build image
@@ -123,7 +79,7 @@ jobs:
           tags: clusterview:ci
           build-args: |
             VERSION=${{ steps.meta.outputs.version }}
-            COMMIT=${{ steps.src.outputs.sha }}
+            COMMIT=${{ steps.meta.outputs.commit }}
             BUILD_DATE=${{ steps.meta.outputs.date }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
