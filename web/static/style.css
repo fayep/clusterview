@@ -71,6 +71,7 @@ button:hover { background: var(--surface-2); }
 main { max-width: 1400px; margin: 0 auto; padding: 20px 24px 48px; display: grid; gap: 20px; }
 
 .banner { padding: 10px 14px; border-radius: 8px; border: 1px solid; }
+.banner.notice { color: var(--warn); border-color: var(--warn); background: color-mix(in srgb, var(--warn) 8%, var(--surface)); }
 .banner.error { color: var(--bad); border-color: var(--bad); background: color-mix(in srgb, var(--bad) 8%, var(--surface)); }
 
 .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
