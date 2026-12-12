@@ -66,10 +66,11 @@ ClusterView is deployed on the provided DigitalOcean Kubernetes cluster (3 nodes
 kubectl --kubeconfig <path-to-kubeconfig> -n clusterview-system port-forward svc/clusterview 8080:80
 ```
 
-Then browse to **http://localhost:8080**. Select a node to see its pods, and a pod to see its
-containers, events and logs. `port-forward` exits if the operator pod is replaced; rerun it,
-or from a clone of this repository use `KUBECONFIG=<path-to-kubeconfig> make port-forward`,
-which reconnects by itself.
+Then browse to **http://localhost:8080** (if 8080 is taken locally, use e.g. `9090:80` and
+http://localhost:9090). Select a node to see its pods, and a pod to see its containers, events
+and logs. `port-forward` exits if the operator pod is replaced; rerun it, or from a clone of
+this repository use `KUBECONFIG=<path-to-kubeconfig> make port-forward` (`PORT=9090` to change
+the port), which reconnects by itself.
 
 **Inspect the operator from the command line:**
 
@@ -91,7 +92,9 @@ kubectl apply -f https://github.com/fayep/clusterview/releases/download/v0.5.0/c
 ```
 
 **Verify it** with the end-to-end smoke test, from a clone of this repository. It checks
-status against the cluster, the RBAC allow/deny matrix and every API endpoint:
+status against the cluster, the RBAC allow/deny matrix and every API endpoint. It needs
+`kubectl`, `jq` and `curl` on your PATH, and it **creates and deletes a short-lived probe
+pod** (`e2e-probe`, a `pause` container) in `clusterview-system`:
 
 ```sh
 KUBECONFIG=<path-to-kubeconfig> EXPECTED_VERSION=0.5.0 hack/e2e.sh
@@ -101,17 +104,21 @@ KUBECONFIG=<path-to-kubeconfig> EXPECTED_VERSION=0.5.0 hack/e2e.sh
 
 ## Quick start (local kind cluster)
 
-**Prerequisites:** Go ≥ 1.26, Docker, `make` (GNU make ≥ 3.81; the stock macOS `make` is fine).
-`kind`, `kubectl` (if not already installed), `controller-gen`, `setup-envtest` and
-`golangci-lint` are installed automatically into `./bin` on first use.
+**Prerequisites:** Go ≥ 1.26, Docker (running), `make` (GNU make ≥ 3.81; the stock macOS
+`make` is fine), `curl` and `jq`. `kind`, `kubectl` (if not already on your PATH),
+`controller-gen`, `setup-envtest` and `golangci-lint` are installed automatically into `./bin`
+on first use.
 
 ```sh
-make e2e          # create a 3-node kind cluster, build + load the image, deploy, run the smoke test
-kubectl -n clusterview-system port-forward svc/clusterview 8080:80
-open http://localhost:8080
+make e2e                 # create a 3-node kind cluster, build + load the image, deploy, run the smoke test
+make kind-port-forward   # UI at http://localhost:8080 (add PORT=9090 to use another port)
 ```
 
-`make kind-deploy` does the same without the smoke test. `make kind-down` deletes the cluster.
+Then open http://localhost:8080. The first `make e2e` downloads those tools, Go modules,
+container images and the kind node image, so expect it to take several minutes; later runs
+reuse the cluster and caches. The kind targets always use the kind cluster's kube context
+(`kind-clusterview`), whatever your current context is. `make kind-deploy` does the same
+without the smoke test, and `make kind-down` deletes the cluster.
 
 ## Deploy to an existing cluster
 
@@ -124,7 +131,8 @@ export IMG=ghcr.io/<you>/clusterview:v0.1.0
 # builds arm64 by default, so build both:
 docker buildx build --platform linux/amd64,linux/arm64 -t "$IMG" --push .
 
-# CRD, namespace, RBAC, Deployment, Service, then the sample ClusterViews (after the CRD is established)
+# CRD, namespace, RBAC, Deployment, Service, then the sample ClusterViews (after the CRD is
+# established). Uses your current kube context; add KUBE_CONTEXT=<context> to pick another.
 make deploy IMG="$IMG"
 
 kubectl get clusterviews
@@ -163,8 +171,8 @@ To remove everything: `make undeploy`.
 **Port-forward (recommended):**
 
 ```sh
-make port-forward            # → http://localhost:8080 (PORT=9090 to change)
-# or, without the repo:
+make port-forward            # → http://localhost:8080 (PORT=9090 to change, KUBE_CONTEXT=… for another cluster)
+# or, without the repo (pick another local port, e.g. 9090:80, if 8080 is taken):
 kubectl -n clusterview-system port-forward svc/clusterview 8080:80
 ```
 
@@ -204,8 +212,8 @@ response buffering and use read timeouts of several minutes. See [Security](#sec
 
 | Command | What it does |
 |---|---|
-| `make dev` | **No cluster needed.** Starts a real kube-apiserver + etcd (envtest), seeds fake nodes, pods and events that keep changing (a crash-looping pod, a flapping node), and runs the operator against it. UI at http://localhost:8080. Pod logs don't work in this mode because there's no kubelet. |
-| `make run` | Runs the operator locally against your current kubeconfig (installs the CRD first). |
+| `make dev` | **No cluster needed.** Starts a real kube-apiserver + etcd (envtest), seeds fake nodes, pods and events that keep changing (a crash-looping pod, a flapping node), and runs the operator against it. UI at http://localhost:8080 (`PORT=9090` to change; it stops with an error if the port is taken). Pod logs don't work in this mode because there's no kubelet. |
+| `make run` | Runs the operator locally against your current kube context (installs the CRD first). UI at http://localhost:8080 (`PORT=…` to change). |
 | `make unit` | Fast unit tests, no extra binaries needed. |
 | `make test` | All tests, including the envtest controller suite (downloads envtest binaries), with coverage. |
 | `make fuzz` | Runs each fuzz target for `FUZZTIME` (default 30s). |

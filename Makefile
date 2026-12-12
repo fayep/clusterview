@@ -14,13 +14,19 @@ GENERATED := api/v1alpha1/zz_generated.deepcopy.go deploy/crd deploy/rbac/role.y
 VERSION_PKG := github.com/fayep/clusterview/internal/version
 LDFLAGS := -X $(VERSION_PKG).Version=$(VERSION) -X $(VERSION_PKG).Commit=$(COMMIT) -X $(VERSION_PKG).BuildDate=$(BUILD_DATE)
 KIND_CLUSTER ?= clusterview
+# kind names its kube context after the cluster; the kind targets always use it explicitly.
+KIND_CONTEXT := kind-$(KIND_CLUSTER)
 NAMESPACE ?= clusterview-system
+# Local port for the UI (make dev, make run, make port-forward).
 PORT ?= 8080
+# Kube context for deploy, undeploy and port-forward; empty means the current context.
+KUBE_CONTEXT ?=
 
 LOCALBIN ?= $(CURDIR)/bin
 KIND ?= $(LOCALBIN)/kind
 # Use kubectl from PATH if present, otherwise a project-local download.
 KUBECTL ?= $(shell command -v kubectl 2>/dev/null || echo $(LOCALBIN)/kubectl)
+KUBECTL_CTX = $(KUBECTL)$(if $(KUBE_CONTEXT), --context $(KUBE_CONTEXT))
 CONTROLLER_GEN ?= $(LOCALBIN)/controller-gen
 SETUP_ENVTEST ?= $(LOCALBIN)/setup-envtest
 GOLANGCI_LINT ?= $(LOCALBIN)/golangci-lint
@@ -40,7 +46,7 @@ KUBECTL_VERSION ?= v1.37.4
 .DEFAULT_GOAL := help
 .PHONY: help
 help: ## Show this help
-	@awk 'BEGIN {FS = ":.*##"} /^[a-zA-Z_-]+:.*?##/ { printf "  \033[36m%-14s\033[0m %s\n", $$1, $$2 } /^##@/ { printf "\n\033[1m%s\033[0m\n", substr($$0, 5) }' $(MAKEFILE_LIST)
+	@awk 'BEGIN {FS = ":.*##"} /^[a-zA-Z0-9_-]+:.*?##/ { printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2 } /^##@/ { printf "\n\033[1m%s\033[0m\n", substr($$0, 5) }' $(MAKEFILE_LIST)
 
 ##@ Development
 
@@ -125,23 +131,35 @@ hooks: ## Install git hooks: pre-commit (credentials, generated files, lint, uni
 	git config core.hooksPath hack/hooks
 	@echo "pre-commit hook installed"
 
+.PHONY: check-port
+# check-port fails if something already listens on 127.0.0.1:$(PORT).
+check-port:
+	@curl -s -o /dev/null --max-time 2 http://127.0.0.1:$(PORT)/; rc=$$?; \
+	if [ $$rc -ne 7 ]; then echo "error: port $(PORT) is already in use; choose another with PORT=<port>" >&2; exit 1; fi
+
 .PHONY: dev
-dev: $(SETUP_ENVTEST) ## No-cluster dev loop: fake API server with seeded, changing data + operator; UI at http://localhost:8080
+# The UI binds 127.0.0.1:$(PORT) and the health and metrics servers are off, so a port that's
+# already in use fails loudly instead of being shared with another listener.
+dev: $(SETUP_ENVTEST) ## No-cluster dev loop: fake API server with seeded, changing data + operator; UI at http://localhost:8080 (PORT=… to change)
+	@$(MAKE) -s check-port
 	@go build -o bin/devcluster ./hack/devcluster && go build -ldflags "$(LDFLAGS)" -o bin/clusterview ./cmd
 	@rm -f bin/devcluster.kubeconfig
 	@export KUBEBUILDER_ASSETS="$$($(SETUP_ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)"; \
 	bin/devcluster bin/devcluster.kubeconfig & DC=$$!; \
 	trap 'kill $$DC 2>/dev/null; wait $$DC 2>/dev/null' EXIT INT TERM; \
 	until [ -s bin/devcluster.kubeconfig ]; do sleep 0.5; done; \
-	echo "UI: http://localhost:8080"; \
-	KUBECONFIG=bin/devcluster.kubeconfig bin/clusterview --leader-elect=false --metrics-bind-address=0
+	echo "UI: http://localhost:$(PORT)"; \
+	KUBECONFIG=bin/devcluster.kubeconfig bin/clusterview --leader-elect=false \
+		--api-bind-address=127.0.0.1:$(PORT) --health-probe-bind-address=0 --metrics-bind-address=0
 
 .PHONY: build run
 build: ## Build the operator binary
 	go build -ldflags "$(LDFLAGS)" -o bin/clusterview ./cmd
-run: ## Run the operator locally against the current kubeconfig; UI at http://localhost:8080
+run: ## Run the operator locally against the current kube context; UI at http://localhost:8080 (PORT=… to change)
+	@$(MAKE) -s check-port
 	$(KUBECTL) apply -f deploy/crd
-	go run -ldflags "$(LDFLAGS)" ./cmd --leader-elect=false
+	go run -ldflags "$(LDFLAGS)" ./cmd --leader-elect=false \
+		--api-bind-address=127.0.0.1:$(PORT) --health-probe-bind-address=0 --metrics-bind-address=0
 
 ##@ Container & deployment
 
@@ -166,35 +184,39 @@ manifests: ## Render a single install manifest for $(IMG) / $(VERSION) into dist
 	@echo "wrote dist/install.yaml (image $(IMG))"
 
 .PHONY: port-forward
-port-forward: ## Forward http://localhost:$(PORT) to the UI, reconnecting across pod restarts (PORT=8080)
-	KUBECTL=$(KUBECTL) NAMESPACE=$(NAMESPACE) hack/port-forward.sh $(PORT)
+port-forward: ## Forward http://localhost:8080 to the UI, reconnecting across pod restarts (PORT=…, KUBE_CONTEXT=…)
+	KUBECTL=$(KUBECTL) KUBECTL_ARGS="$(if $(KUBE_CONTEXT),--context $(KUBE_CONTEXT))" NAMESPACE=$(NAMESPACE) hack/port-forward.sh $(PORT)
 
 .PHONY: deploy undeploy
 # ClusterViews (samples) can only be created after the CRD is Established.
-deploy: manifests ## Deploy CRD, RBAC, operator and sample ClusterViews using $(IMG)
-	$(KUBECTL) apply --server-side -f dist/install.yaml
-	$(KUBECTL) wait --for=condition=Established crd/clusterviews.clusterview.example.com --timeout=60s
-	$(KUBECTL) apply -f deploy/samples
-	$(KUBECTL) -n $(NAMESPACE) rollout status deploy/clusterview --timeout=180s
-undeploy: ## Remove everything deployed by `make deploy`
-	$(KUBECTL) delete -f deploy/samples --ignore-not-found
-	$(KUBECTL) delete -k deploy --ignore-not-found
+deploy: manifests ## Deploy CRD, RBAC, operator and sample ClusterViews using $(IMG) (current context, or KUBE_CONTEXT=…)
+	$(KUBECTL_CTX) apply --server-side -f dist/install.yaml
+	$(KUBECTL_CTX) wait --for=condition=Established crd/clusterviews.clusterview.example.com --timeout=60s
+	$(KUBECTL_CTX) apply -f deploy/samples
+	$(KUBECTL_CTX) -n $(NAMESPACE) rollout status deploy/clusterview --timeout=180s
+undeploy: ## Remove everything deployed by `make deploy` (current context, or KUBE_CONTEXT=…)
+	$(KUBECTL_CTX) delete -f deploy/samples --ignore-not-found
+	$(KUBECTL_CTX) delete -k deploy --ignore-not-found
 
-.PHONY: kind-up kind-down kind-deploy e2e
+# The kind targets act on the kind cluster's context ($(KIND_CONTEXT)), whatever the current
+# context is.
+.PHONY: kind-up kind-down kind-deploy kind-port-forward e2e
 kind-up: $(KIND) $(LOCALBIN)/kubectl ## Create a local 3-node kind cluster
 	$(KIND) get clusters | grep -qx $(KIND_CLUSTER) || $(KIND) create cluster --name $(KIND_CLUSTER) --config hack/kind.yaml --wait 120s
-kind-down: ## Delete the kind cluster
+kind-down: $(KIND) ## Delete the kind cluster
 	$(KIND) delete cluster --name $(KIND_CLUSTER)
 # kind doesn't re-pull a re-loaded tag, so restart the deployment to pick up a rebuilt image.
 kind-deploy: kind-up docker-build ## Build image, load it into kind, deploy
 	$(KIND) load docker-image $(IMG) --name $(KIND_CLUSTER)
-	$(MAKE) deploy IMG=$(IMG)
-	$(KUBECTL) -n $(NAMESPACE) rollout restart deploy/clusterview
-	$(KUBECTL) -n $(NAMESPACE) rollout status deploy/clusterview --timeout=180s
+	$(MAKE) deploy IMG=$(IMG) KUBE_CONTEXT=$(KIND_CONTEXT)
+	$(KUBECTL) --context $(KIND_CONTEXT) -n $(NAMESPACE) rollout restart deploy/clusterview
+	$(KUBECTL) --context $(KIND_CONTEXT) -n $(NAMESPACE) rollout status deploy/clusterview --timeout=180s
+kind-port-forward: ## Forward http://localhost:8080 to the UI on the kind cluster (PORT=… to change)
+	@$(MAKE) -s port-forward KUBE_CONTEXT=$(KIND_CONTEXT)
 e2e: kind-deploy ## Deploy to kind and run the end-to-end smoke test
-	PATH="$(dir $(KUBECTL)):$$PATH" EXPECTED_VERSION="$(VERSION)" hack/e2e.sh
+	KUBECTL=$(KUBECTL) KUBE_CONTEXT=$(KIND_CONTEXT) EXPECTED_VERSION="$(VERSION)" hack/e2e.sh
 
-##@ Tools
+# Tools, installed into bin/ on first use.
 
 $(CONTROLLER_GEN):
 	GOBIN=$(LOCALBIN) go install sigs.k8s.io/controller-tools/cmd/controller-gen@$(CONTROLLER_TOOLS_VERSION)

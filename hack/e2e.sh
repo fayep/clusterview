@@ -1,7 +1,24 @@
 #!/usr/bin/env bash
-# End-to-end smoke test against the cluster in the current kubeconfig context, with the operator
-# already deployed (`make deploy` / `make kind-deploy`). Used by CI and runnable locally.
+# End-to-end smoke test against a cluster with the operator already deployed (`make deploy` /
+# `make kind-deploy`). Used by CI and runnable locally.
+#
+# Targets KUBE_CONTEXT if set, otherwise the current kubeconfig context. Needs kubectl (or
+# KUBECTL=<path>), jq and curl. Creates and deletes a short-lived probe pod (e2e-probe, a pause
+# container) in the operator's namespace.
 set -euo pipefail
+
+KUBECTL=${KUBECTL:-kubectl}
+for tool in "$KUBECTL" jq curl; do
+  if ! command -v "$tool" >/dev/null; then
+    echo "e2e.sh needs $tool on PATH (kubectl from this repo: PATH=\"\$PWD/bin:\$PATH\" or KUBECTL=bin/kubectl)" >&2
+    exit 2
+  fi
+done
+context_args=()
+if [[ -n "${KUBE_CONTEXT:-}" ]]; then context_args=(--context "$KUBE_CONTEXT"); fi
+# Every kubectl call below goes to the selected context.
+kubectl() { command "$KUBECTL" ${context_args[@]+"${context_args[@]}"} "$@"; }
+echo "Context: ${KUBE_CONTEXT:-$(command "$KUBECTL" config current-context 2>/dev/null) (current)}"
 
 NS=${NAMESPACE:-clusterview-system}
 SA="system:serviceaccount:${NS}:clusterview"

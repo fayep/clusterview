@@ -34,7 +34,7 @@ Design decisions sections before changing behavior. This file covers how to work
 | `make test` | Go changes. Adds the envtest controller suite (real API server) and coverage |
 | `make generate` | After changing `api/` types or `+kubebuilder` markers; commit the output |
 | `make fuzz` | Changes to `internal/cluster` aggregation or `internal/server` handlers |
-| `make kind-deploy && hack/e2e.sh` | Changes to the operator, manifests, Dockerfile or UI behavior |
+| `make e2e` | Changes to the operator, manifests, Dockerfile or UI behavior (builds, deploys to kind and runs `hack/e2e.sh`, always on the kind context) |
 | `make verify` | Everything CI's verify job runs (generated-file drift, lint, all tests) |
 
 Report test results faithfully, including failures. For UI changes, check them in a browser
