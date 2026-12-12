@@ -65,6 +65,8 @@ Report test results faithfully, including failures. For UI changes, check them i
   possibly-empty arrays as `${a[@]+"${a[@]}"}`. Test scripts in `hack/release-scripts_test.sh`.
 - **Docs:** update `README.md` in the same PR when behavior, commands or limits change, and
   `docs/RELEASING.md` when the delivery pipeline, versioning or repository settings change. `CHANGELOG.md` is generated at release time; don't write one.
+  Don't name the current release in docs: every merge makes a new one, so link
+  `releases/latest` instead.
 
 ## Safety
 
