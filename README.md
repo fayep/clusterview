@@ -49,11 +49,11 @@ live pod logs.
 
 ClusterView is deployed on the provided DigitalOcean Kubernetes cluster (3 nodes), in the
 `clusterview-system` namespace, from release
-[v0.5.0](https://github.com/fayep/clusterview/releases/tag/v0.5.0):
+[v0.5.6](https://github.com/fayep/clusterview/releases/tag/v0.5.6):
 
 | Kind | Name | Notes |
 |---|---|---|
-| Deployment | `clusterview` | `ghcr.io/fayep/clusterview:0.5.0`, pinned by digest and signed |
+| Deployment | `clusterview` | `ghcr.io/fayep/clusterview:0.5.6`, pinned by digest and signed |
 | Service | `clusterview` | ClusterIP (not public; see [Security](#security)) |
 | CustomResourceDefinition | `clusterviews.clusterview.example.com` | |
 | ClusterView | `cluster` | the whole cluster |
@@ -87,9 +87,9 @@ kubectl -n clusterview-system logs deploy/clusterview     # operator logs
 **How it was deployed** (the same commands upgrade it to a newer release):
 
 ```sh
-kubectl apply --server-side -f https://github.com/fayep/clusterview/releases/download/v0.5.0/install.yaml
+kubectl apply --server-side -f https://github.com/fayep/clusterview/releases/download/v0.5.6/install.yaml
 kubectl wait --for=condition=Established crd/clusterviews.clusterview.example.com
-kubectl apply -f https://github.com/fayep/clusterview/releases/download/v0.5.0/clusterview-samples.yaml
+kubectl apply -f https://github.com/fayep/clusterview/releases/download/v0.5.6/clusterview-samples.yaml
 ```
 
 **Verify it** with the end-to-end smoke test, from a clone of this repository. It checks
@@ -98,7 +98,7 @@ status against the cluster, the RBAC allow/deny matrix and every API endpoint. I
 pod** (`e2e-probe`, a `pause` container) in `clusterview-system`:
 
 ```sh
-KUBECONFIG=<path-to-kubeconfig> EXPECTED_VERSION=0.5.0 hack/e2e.sh
+KUBECONFIG=<path-to-kubeconfig> EXPECTED_VERSION=0.5.6 hack/e2e.sh
 ```
 
 ---
