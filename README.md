@@ -413,8 +413,10 @@ complexity here.
 re-fetch whatever view and node they're showing. This keeps the hub filter-agnostic and
 stateless. The cost is one extra request per update per client, which is acceptable with
 coalescing to at most once per second. WebSockets would add complexity with no benefit,
-because traffic is one-way. If a proxy blocks SSE, the UI falls back to polling every 15
-seconds.
+because traffic is one-way. The page also refreshes every 15 seconds regardless, which keeps
+Kubernetes Events (not watched, so they produce no notifications) and quiet clusters current,
+and covers proxies that block SSE. Refreshes redraw only what changed, relative times tick on
+their own, and an open pod dialog updates in place without interrupting its log stream.
 
 **Vanilla JS UI, no build step.** It's about 500 lines of plain JS, so there's no Node
 toolchain in the build, image or CI (its syntax is still linted, with esbuild via `go run`).
@@ -616,8 +618,6 @@ requesting 1 PiB.
 - **Packaging:** Kustomize plus a single rendered `install.yaml` covers the requirement with no
   extra tooling. A Helm chart would be the next step for configurable installs (image, service
   type, flags).
-- **Node events in the UI** refresh when you reselect a node rather than live. Pod/node state
-  itself is live.
 
 ## License
 

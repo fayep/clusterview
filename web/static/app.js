@@ -152,6 +152,14 @@ function fmtAge(ts) {
   if (s < 86400) return `${Math.floor(s / 3600)}h`;
   return `${Math.floor(s / 86400)}d`;
 }
+// age renders a relative time; the ticker below keeps every one on the page current.
+function age(ts) {
+  return h("span", { "data-ts": ts || "" }, fmtAge(ts));
+}
+setInterval(() => {
+  for (const el of document.querySelectorAll("[data-ts]")) el.textContent = fmtAge(el.dataset.ts);
+}, 5000);
+
 function pct(a, b) { return b > 0 ? Math.round((a / b) * 100) : 0; }
 
 function meter(used, total, fmt, title) {
@@ -322,7 +330,7 @@ function renderNodes() {
     h("td", { title: PHASES.map((p) => `${p}: ${n.podPhases[p] || 0}`).join("\n") },
       `${n.podCount}`, n.allocatable.pods ? h("span", { class: "muted" }, ` / ${n.allocatable.pods}`) : null),
     h("td", { class: "mono" }, n.kubeletVersion || "–"),
-    h("td", {}, fmtAge(n.createdAt)));
+    h("td", {}, age(n.createdAt)));
   }));
 }
 
@@ -341,7 +349,7 @@ function eventsTable(events, limit = 10) {
       h("td", {}, e.reason),
       h("td", { class: "wrap" }, e.message),
       h("td", {}, e.count),
-      h("td", { title: e.lastSeen }, fmtAge(e.lastSeen)))))));
+      h("td", { title: e.lastSeen }, age(e.lastSeen)))))));
 }
 
 function renderNodeDetail(events) {
@@ -362,7 +370,7 @@ function renderNodeDetail(events) {
       h("td", {}, p.ready),
       h("td", { class: p.restarts > 0 ? "s-warn" : "" }, p.restarts),
       h("td", { class: reasonClass(p) }, p.reason || ""),
-      h("td", {}, fmtAge(p.createdAt)));
+      h("td", {}, age(p.createdAt)));
   });
 
   sec.replaceChildren(
@@ -381,7 +389,7 @@ function renderNodeDetail(events) {
           h("dt", {}, "Architecture"), h("dd", {}, d.architecture || "–"),
           h("dt", {}, "Roles"), h("dd", {}, d.roles.join(", ") || "–"),
           h("dt", {}, "Taints"), h("dd", { class: "mono" }, d.taints?.join(", ") || "none"),
-          h("dt", {}, "Age"), h("dd", {}, fmtAge(d.createdAt))),
+          h("dt", {}, "Age"), h("dd", {}, age(d.createdAt))),
         h("h3", {}, "Resources"),
         h("table", { class: "table" },
           h("thead", {}, h("tr", {}, h("th", {}), h("th", {}, "Capacity"), h("th", {}, "Allocatable"), h("th", {}, "Requested"))),
@@ -406,7 +414,7 @@ function renderNodeDetail(events) {
               h("td", { class: "mono" }, c.status),
               h("td", {}, h("span", { class: `badge ${health.cls}` }, health.text)),
               h("td", { class: "wrap" }, breakable(c.reason || "")),
-              h("td", {}, fmtAge(c.lastTransitionTime)));
+              h("td", {}, age(c.lastTransitionTime)));
           })))))),
 
     h("h3", {}, `Pods (${d.pods.length})`),
@@ -434,37 +442,74 @@ function restoreFocus(sel) {
 let logAbort = null;
 let reloadLogs = null; // reloads the open pod dialog's logs; null when the dialog is closed
 
+// podView describes the open pod dialog: its pod and how to refresh it. Null when closed.
+let podView = null;
+const POD_EVENTS_REFRESH_MS = 15000;
+
 function openPod(p) {
   state.pod = p;
   const dlg = $("#pod-dialog");
-  $("#pod-title").replaceChildren(copyable(p.namespace, "namespace", "mono muted"), h("span", { class: "muted" }, " / "), copyable(p.name, "pod name"), " ", phaseBadge(p));
 
   const containerSel = h("select", { "aria-label": "Container" }, p.containers.map((c) => h("option", { value: c.name }, c.name)));
   const tailSel = h("select", { "aria-label": "Lines" }, [100, 500, 2000].map((n) => h("option", { value: n, selected: n === 500 }, `last ${n} lines`)));
   const follow = h("input", { type: "checkbox", id: "log-follow" });
   const previous = h("input", { type: "checkbox", id: "log-prev" });
   const out = h("pre", { class: "logs", "aria-live": "polite" }, "");
+  const notice = h("div", { class: "banner notice", hidden: true }, "This pod no longer exists (it was deleted or replaced). Its last known state is shown.");
+  const summaryBox = h("div", {});
   const eventsBox = h("div", {}, h("div", { class: "muted" }, "Loading…"));
 
   const load = () => loadLogs(p, containerSel.value, tailSel.value, follow.checked, previous.checked, out);
   reloadLogs = () => { if (follow.checked) load(); };
   [containerSel, tailSel, follow, previous].forEach((el) => el.addEventListener("change", load));
 
+  let shown = "";
+  const update = (pod) => {
+    notice.hidden = Boolean(pod);
+    if (!pod) return;
+    const key = JSON.stringify(pod);
+    if (key === shown) return;
+    shown = key;
+    state.pod = pod;
+    $("#pod-title").replaceChildren(copyable(pod.namespace, "namespace", "mono muted"), h("span", { class: "muted" }, " / "), copyable(pod.name, "pod name"), " ", phaseBadge(pod));
+    summaryBox.replaceChildren(
+      h("div", { class: "grid-2" },
+        h("dl", { class: "kv" },
+          h("dt", {}, "Node"), h("dd", {}, pod.nodeName ? copyable(pod.nodeName, "node name") : "unscheduled"),
+          h("dt", {}, "Pod IP"), h("dd", {}, copyable(pod.podIP, "pod IP")),
+          h("dt", {}, "Ready"), h("dd", {}, pod.ready),
+          h("dt", {}, "Restarts"), h("dd", {}, pod.restarts),
+          h("dt", {}, "Age"), h("dd", {}, age(pod.createdAt))),
+        h("div", {})),
+      h("h3", {}, "Containers"),
+      h("div", { class: "table-wrap" }, h("table", { class: "table" },
+        h("thead", {}, h("tr", {}, ["Name", "Image", "State", "Ready", "Restarts", "Reason"].map((t) => h("th", {}, t)))),
+        h("tbody", {}, pod.containers.map((c) => h("tr", {},
+          h("td", {}, copyable(c.name, "container name")), h("td", { class: "wrap" }, copyable(c.image, "image")), h("td", {}, c.state),
+          h("td", {}, c.ready ? "yes" : "no"), h("td", {}, c.restarts), h("td", { class: "s-bad" }, c.reason || "")))))));
+  };
+
+  let eventsAt = 0;
+  let eventsShown = "";
+  const refreshEvents = (force) => {
+    if (!force && Date.now() - eventsAt < POD_EVENTS_REFRESH_MS) return;
+    eventsAt = Date.now();
+    api(`/api/namespaces/${encodeURIComponent(p.namespace)}/pods/${encodeURIComponent(p.name)}/events`)
+      .then((evs) => {
+        const key = JSON.stringify(evs);
+        if (key === eventsShown) return;
+        eventsShown = key;
+        eventsBox.replaceChildren(eventsTable(evs));
+      })
+      .catch((err) => { if (!eventsShown) eventsBox.replaceChildren(h("div", { class: "s-bad" }, err.message)); });
+  };
+
+  podView = { namespace: p.namespace, name: p.name, update, refreshEvents };
+  update(p);
+
   $("#pod-body").replaceChildren(
-    h("div", { class: "grid-2" },
-      h("dl", { class: "kv" },
-        h("dt", {}, "Node"), h("dd", {}, p.nodeName ? copyable(p.nodeName, "node name") : "unscheduled"),
-        h("dt", {}, "Pod IP"), h("dd", {}, copyable(p.podIP, "pod IP")),
-        h("dt", {}, "Ready"), h("dd", {}, p.ready),
-        h("dt", {}, "Restarts"), h("dd", {}, p.restarts),
-        h("dt", {}, "Age"), h("dd", {}, fmtAge(p.createdAt))),
-      h("div", {})),
-    h("h3", {}, "Containers"),
-    h("div", { class: "table-wrap" }, h("table", { class: "table" },
-      h("thead", {}, h("tr", {}, ["Name", "Image", "State", "Ready", "Restarts", "Reason"].map((t) => h("th", {}, t)))),
-      h("tbody", {}, p.containers.map((c) => h("tr", {},
-        h("td", {}, copyable(c.name, "container name")), h("td", { class: "wrap" }, copyable(c.image, "image")), h("td", {}, c.state),
-        h("td", {}, c.ready ? "yes" : "no"), h("td", {}, c.restarts), h("td", { class: "s-bad" }, c.reason || "")))))),
+    notice,
+    summaryBox,
     h("h3", {}, "Events"),
     eventsBox,
     h("h3", {}, "Logs"),
@@ -477,9 +522,15 @@ function openPod(p) {
 
   dlg.showModal();
   load();
-  api(`/api/namespaces/${encodeURIComponent(p.namespace)}/pods/${encodeURIComponent(p.name)}/events`)
-    .then((evs) => eventsBox.replaceChildren(eventsTable(evs)))
-    .catch((err) => eventsBox.replaceChildren(h("div", { class: "s-bad" }, err.message)));
+  refreshEvents(true);
+}
+
+// updateOpenPod brings the open pod dialog up to date with the latest node detail.
+function updateOpenPod() {
+  if (!podView) return;
+  const pod = state.detail?.pods.find((x) => x.namespace === podView.namespace && x.name === podView.name);
+  podView.update(pod);
+  podView.refreshEvents(false);
 }
 
 async function loadLogs(p, container, tail, follow, previous, out) {
@@ -518,11 +569,13 @@ $("#pod-close").addEventListener("click", () => $("#pod-dialog").close());
 $("#pod-dialog").addEventListener("close", () => {
   if (logAbort) logAbort.abort();
   reloadLogs = null;
+  podView = null;
   state.pod = null;
 });
 
 // ---------- data loading ----------
 
+let renderedNodesKey = "";
 async function refresh() {
   try {
     const [views, snapshot] = await Promise.all([api("/api/views"), api(`/api/cluster${viewQS()}`)]);
@@ -530,7 +583,11 @@ async function refresh() {
     state.snapshot = snapshot;
     renderViews();
     renderSummary();
-    renderNodes();
+    const nodesKey = JSON.stringify([snapshot.nodes, state.node]);
+    if (nodesKey !== renderedNodesKey) {
+      renderedNodesKey = nodesKey;
+      renderNodes();
+    }
     if (state.node) await loadNode(false);
     showError(null);
   } catch (err) {
@@ -541,20 +598,30 @@ async function refresh() {
 // Node detail and node events load together; events are cached per node so a live refresh
 // (which re-fetches only the pod list) never blanks them.
 let nodeSeq = 0;
+let renderedNodeKey = "";
+const NODE_EVENTS_REFRESH_MS = 15000;
 async function loadNode(withEvents) {
   if (!state.node) { state.detail = null; renderNodeDetail(null); return; }
   const node = state.node;
   const seq = ++nodeSeq;
   try {
-    const needEvents = withEvents || state.events?.node !== node;
+    const cached = state.events?.node === node ? state.events : null;
+    const reuse = !withEvents && cached && Date.now() - cached.at < NODE_EVENTS_REFRESH_MS;
     const [detail, events] = await Promise.all([
       api(`/api/nodes/${encodeURIComponent(node)}${viewQS()}`),
-      needEvents ? api(`/api/nodes/${encodeURIComponent(node)}/events`).catch(() => []) : Promise.resolve(state.events.items),
+      reuse ? Promise.resolve(cached.items) : api(`/api/nodes/${encodeURIComponent(node)}/events`).catch(() => cached?.items || []),
     ]);
     if (seq !== nodeSeq || node !== state.node) return; // a newer load superseded this one
     state.detail = detail;
-    state.events = { node, items: events };
-    renderNodeDetail(events);
+    state.events = { node, items: events, at: reuse ? cached.at : Date.now() };
+    // Redraw only when something changed, so periodic refreshes keep selections, focus and
+    // copy-button feedback intact.
+    const key = JSON.stringify([detail, events]);
+    if (withEvents || key !== renderedNodeKey) {
+      renderedNodeKey = key;
+      renderNodeDetail(events);
+    }
+    updateOpenPod();
   } catch (err) {
     if (seq !== nodeSeq) return;
     if (err.status !== 404) {
@@ -641,8 +708,9 @@ function connectLive() {
     if (es.readyState === EventSource.CLOSED) setTimeout(connectLive, 3000);
   };
 }
-// Polls every 15s while the SSE connection is not open.
-setInterval(() => { if ($("#live").className !== "live on") refresh(); }, 15000);
+// Refreshes every 15s even while the live stream is connected: change notifications only cover
+// Nodes, Pods and ClusterViews, so events would otherwise go stale on a quiet cluster.
+setInterval(refresh, 15000);
 
 window.addEventListener("hashchange", () => { readHash(); refresh(); });
 
