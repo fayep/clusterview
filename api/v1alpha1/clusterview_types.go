@@ -14,6 +14,11 @@ const (
 
 	// ConditionReady reports whether the last aggregation succeeded.
 	ConditionReady = "Ready"
+
+	// MaxStatusNodes is the most entries status.nodes holds (Kubernetes' tested node limit).
+	// Larger clusters list the first MaxStatusNodes by name and report the rest in
+	// status.nodesOmitted. Keep in sync with the MaxItems marker on Nodes.
+	MaxStatusNodes = 5000
 )
 
 // ClusterViewSpec configures what the operator observes.
@@ -94,11 +99,18 @@ type ClusterViewStatus struct {
 	// +optional
 	PodPhases PodPhaseCounts `json:"podPhases"`
 
-	// Nodes lists the selected nodes with their readiness and pod count, sorted by name.
+	// Nodes lists the selected nodes with their readiness and pod count, sorted by name. At most
+	// MaxStatusNodes are listed; see NodesOmitted.
 	// +optional
 	// +listType=map
 	// +listMapKey=name
+	// +kubebuilder:validation:MaxItems=5000
 	Nodes []NodeSummary `json:"nodes,omitempty"`
+
+	// NodesOmitted counts selected nodes not listed in Nodes because of the MaxStatusNodes
+	// limit. They are still included in the counts above.
+	// +optional
+	NodesOmitted int32 `json:"nodesOmitted,omitempty"`
 
 	// +optional
 	// +listType=map
