@@ -29,17 +29,73 @@ live pod logs.
 
 ## Contents
 
-1. [Quick start (local kind cluster)](#quick-start-local-kind-cluster)
-2. [Deploy to an existing cluster](#deploy-to-an-existing-cluster)
-3. [Accessing the UI](#accessing-the-ui)
-4. [Local development](#local-development)
-5. [The ClusterView resource](#the-clusterview-resource)
-6. [HTTP API](#http-api)
-7. [Architecture](#architecture)
-8. [Design decisions and tradeoffs](#design-decisions-and-tradeoffs)
-9. [Testing, CI and releases](#testing-ci-and-releases)
-10. [Supported scale and limits](#supported-scale-and-limits)
-11. [Limitations and future work](#limitations-and-future-work)
+1. [Reviewing the deployment on the provided cluster](#reviewing-the-deployment-on-the-provided-cluster)
+2. [Quick start (local kind cluster)](#quick-start-local-kind-cluster)
+3. [Deploy to an existing cluster](#deploy-to-an-existing-cluster)
+4. [Accessing the UI](#accessing-the-ui)
+5. [Local development](#local-development)
+6. [The ClusterView resource](#the-clusterview-resource)
+7. [HTTP API](#http-api)
+8. [Architecture](#architecture)
+9. [Design decisions and tradeoffs](#design-decisions-and-tradeoffs)
+10. [Testing, CI and releases](#testing-ci-and-releases)
+11. [Supported scale and limits](#supported-scale-and-limits)
+12. [Limitations and future work](#limitations-and-future-work)
+
+---
+
+## Reviewing the deployment on the provided cluster
+
+ClusterView is deployed on the provided DigitalOcean Kubernetes cluster (3 nodes), in the
+`clusterview-system` namespace, from release
+[v0.4.2](https://github.com/fayep/clusterview/releases/tag/v0.4.2):
+
+| Kind | Name | Notes |
+|---|---|---|
+| Deployment | `clusterview` | `ghcr.io/fayep/clusterview:0.4.2`, pinned by digest and signed |
+| Service | `clusterview` | ClusterIP (not public; see [Security](#security)) |
+| CustomResourceDefinition | `clusterviews.clusterview.example.com` | |
+| ClusterView | `cluster` | the whole cluster |
+| ClusterView | `system` | namespaces `kube-system` and `clusterview-system` |
+| ServiceAccount, ClusterRole + binding | `clusterview`, `clusterview-manager` | least privilege; see the [RBAC table](#design-decisions-and-tradeoffs) |
+| Role + binding | `clusterview-leader-election` | leader-election Lease in `clusterview-system` |
+
+**Open the UI** with the kubeconfig for that cluster:
+
+```sh
+kubectl --kubeconfig <path-to-kubeconfig> -n clusterview-system port-forward svc/clusterview 8080:80
+```
+
+Then browse to **http://localhost:8080**. Select a node to see its pods, and a pod to see its
+containers, events and logs. `port-forward` exits if the operator pod is replaced; rerun it,
+or from a clone of this repository use `KUBECONFIG=<path-to-kubeconfig> make port-forward`,
+which reconnects by itself.
+
+**Inspect the operator from the command line:**
+
+```sh
+export KUBECONFIG=<path-to-kubeconfig>
+kubectl get clusterviews                                  # summary columns
+kubectl get clusterview cluster -o yaml                   # full status
+kubectl -n clusterview-system get deploy clusterview \
+  -o jsonpath='{.spec.template.spec.containers[0].image}' # deployed version
+kubectl -n clusterview-system logs deploy/clusterview     # operator logs
+```
+
+**How it was deployed** (the same commands upgrade it to a newer release):
+
+```sh
+kubectl apply --server-side -f https://github.com/fayep/clusterview/releases/download/v0.4.2/install.yaml
+kubectl wait --for=condition=Established crd/clusterviews.clusterview.example.com
+kubectl apply -f https://github.com/fayep/clusterview/releases/download/v0.4.2/clusterview-samples.yaml
+```
+
+**Verify it** with the end-to-end smoke test, from a clone of this repository. It checks
+status against the cluster, the RBAC allow/deny matrix and every API endpoint:
+
+```sh
+KUBECONFIG=<path-to-kubeconfig> EXPECTED_VERSION=0.4.2 hack/e2e.sh
+```
 
 ---
 
