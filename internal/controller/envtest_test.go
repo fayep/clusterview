@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	cvv1 "github.com/fayep/clusterview/api/v1alpha1"
 	"github.com/fayep/clusterview/internal/cluster/clustertest"
@@ -28,6 +30,29 @@ import (
 // k8sClient talks directly to the envtest API server (not through the manager's cache).
 // Nil when envtest isn't running.
 var k8sClient client.Client
+
+// reconciles counts the controller's reconciles per ClusterView name in the envtest suite.
+var reconciles = &reconcileCounter{counts: map[string]int{}}
+
+type reconcileCounter struct {
+	mu     sync.Mutex
+	counts map[string]int
+}
+
+func (c *reconcileCounter) wrap(inner reconcile.Reconciler) reconcile.Reconciler {
+	return reconcile.Func(func(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
+		c.mu.Lock()
+		c.counts[req.Name]++
+		c.mu.Unlock()
+		return inner.Reconcile(ctx, req)
+	})
+}
+
+func (c *reconcileCounter) get(name string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.counts[name]
+}
 
 // TestMain starts a real kube-apiserver + etcd (envtest) with the controller running against
 // it. Skipped with -short or when KUBEBUILDER_ASSETS is unset (set REQUIRE_ENVTEST=1, as CI
@@ -72,7 +97,8 @@ func runMain(m *testing.M) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	if err := (&ClusterViewReconciler{Client: mgr.GetClient()}).SetupWithManager(mgr); err != nil {
+	r := &ClusterViewReconciler{Client: mgr.GetClient()}
+	if err := r.setup(mgr, reconciles.wrap(r)); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
@@ -289,6 +315,14 @@ func TestEnvtestInvalidSpec(t *testing.T) {
 		}
 		return nil
 	})
+
+	// Terminal until the spec changes: no requeue loop, even though no refreshInterval was set.
+	time.Sleep(2 * time.Second)
+	settled := reconciles.get("bad-selector")
+	time.Sleep(3 * time.Second)
+	if got := reconciles.get("bad-selector"); got != settled {
+		t.Errorf("invalid spec reconciled %d more time(s) with nothing changing", got-settled)
+	}
 }
 
 func TestEnvtestCRDValidation(t *testing.T) {
@@ -315,4 +349,54 @@ func TestEnvtestCRDValidation(t *testing.T) {
 	if cv.Spec.RefreshInterval == nil || cv.Spec.RefreshInterval.Duration != 30*time.Second {
 		t.Errorf("refreshInterval = %v, want default 30s", cv.Spec.RefreshInterval)
 	}
+}
+
+// TestEnvtestReconcileQuiescence checks against a real API server that the controller's own
+// status writes don't re-trigger it, that pod updates the summary doesn't read are filtered
+// out, and that relevant ones still get through. refreshInterval is 1h, so no resync interferes.
+func TestEnvtestReconcileQuiescence(t *testing.T) {
+	requireEnvtest(t)
+	ctx := context.Background()
+	createNamespace(ctx, t, "quiet")
+	pod := createPod(ctx, t, "quiet", "q1", "", corev1.PodPending)
+	createView(ctx, t, "quiet", cvv1.ClusterViewSpec{
+		Namespaces: []string{"quiet"}, RefreshInterval: &metav1.Duration{Duration: time.Hour},
+	})
+	eventually(t, func() error {
+		st, err := viewStatus(ctx, "quiet")
+		if err != nil || !meta.IsStatusConditionTrue(st.Conditions, cvv1.ConditionReady) || st.PodCount != 1 {
+			return fmt.Errorf("status %+v err=%w", st, err)
+		}
+		return nil
+	})
+
+	time.Sleep(2 * time.Second) // let the reconcile that wrote status settle
+	settled := reconciles.get("quiet")
+	time.Sleep(4 * time.Second)
+	if got := reconciles.get("quiet"); got != settled {
+		t.Fatalf("reconciles went from %d to %d with nothing changing: status writes re-trigger the controller", settled, got)
+	}
+
+	// A label change doesn't affect the summary and must be filtered out.
+	pod.Labels = map[string]string{"touched": "yes"}
+	if err := k8sClient.Update(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(3 * time.Second)
+	if got := reconciles.get("quiet"); got != settled {
+		t.Errorf("a pod label change triggered %d reconcile(s)", got-settled)
+	}
+
+	// A phase change does affect it and must get through.
+	pod.Status.Phase = corev1.PodRunning
+	if err := k8sClient.Status().Update(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, func() error {
+		st, err := viewStatus(ctx, "quiet")
+		if err != nil || st.PodPhases.Running != 1 || reconciles.get("quiet") == settled {
+			return fmt.Errorf("running=%d reconciles=%d err=%w", st.PodPhases.Running, reconciles.get("quiet"), err)
+		}
+		return nil
+	})
 }

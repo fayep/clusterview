@@ -267,7 +267,10 @@ status:
 ```
 
 The resource is cluster-scoped (short name `cv`). An invalid node selector sets
-`Ready=False, reason=InvalidSpec` instead of hot-looping.
+`Ready=False, reason=InvalidSpec` and clears the counts, so nothing from the previous spec is
+reported as current; it isn't retried until the spec changes. If the summary can't be computed
+(e.g. the cache is unavailable), `Ready=False, reason=SnapshotFailed` is set, the last good
+counts and `observedGeneration` are kept, and the reconcile is retried with backoff.
 
 ## HTTP API
 
@@ -366,7 +369,9 @@ only status writer.
 
 **Status is bounded.** It holds per-node summaries (name, ready, pod count) but never pod
 lists, which would grow with the cluster toward etcd's ~1.5 MiB object limit. Per-pod detail
-lives in the API.
+lives in the API. `status.nodes` lists at most 5,000 nodes (Kubernetes' tested limit, enforced
+by the CRD schema); beyond that it keeps the first 5,000 by name, `status.nodesOmitted` counts
+the rest, and the counts still cover every node.
 
 **Cluster-scoped CRD.** A ClusterView describes nodes, which are cluster-scoped, and pods
 across namespaces, so it can't meaningfully live in one namespace. It also keeps RBAC simple:
@@ -459,8 +464,8 @@ Built-in authentication is deliberately out of scope (see
 | Layer | What it covers | Where |
 |---|---|---|
 | Unit | Aggregation: readiness, phases, filters, requests (init containers and overhead), pod conversion | `internal/cluster` |
-| Fake client | HTTP handlers (status codes, filtering, events sorting, logs, SSE); reconciler status-write policy (no-op skips, heartbeat, invalid spec) with an injectable clock | `internal/server`, `internal/controller` |
-| envtest | Real API server: watches drive updates (refreshInterval 1h, so the resync can't explain them), node readiness flips, pod deletion, namespace/selector views, CRD CEL validation and defaulting | `internal/controller/envtest_test.go` |
+| Fake client | HTTP handlers (status codes, filtering, events sorting, logs, SSE); reconciler status-write policy (no-op skips, heartbeat, invalid spec clears counts and stops heartbeats, snapshot failure reported and retried, `status.nodes` bound) with an injectable clock; watch predicates (irrelevant pod/node updates dropped, relevant ones passed) | `internal/server`, `internal/controller` |
+| envtest | Real API server: watches drive updates (refreshInterval 1h, so the resync can't explain them), node readiness flips, pod deletion, namespace/selector views, the controller's own status writes and irrelevant pod updates trigger no reconciles, CRD CEL validation and defaulting | `internal/controller/envtest_test.go` |
 | e2e (kind) | Image builds and deploys; status matches `kubectl`; reaction to a new pod via watch; RBAC allow/deny matrix; every API endpoint including logs and SSE; UI served | `hack/e2e.sh` |
 | Release scripts | Commit-message validation (hook and range modes), version bumps from commit types and breaking-change footers, first release 0.1.0, semver ordering, idempotent re-runs, release-notes grouping by type and PR links (42 checks in throwaway git repos) | `hack/release-scripts_test.sh` |
 | Fuzz | `FuzzBuild`: random clusters (quantities, phases, restarts, unscheduled and dangling pods) must keep the aggregation invariants (values within caps, counts add up, filter doesn't change node requests). `FuzzHandler`: arbitrary paths and queries never panic or produce a 5xx, and `/api/` errors are always JSON. Runs 30s per target in CI; failing inputs are uploaded and, once committed under `testdata/fuzz/`, replayed by every `go test` | `internal/cluster`, `internal/server` |

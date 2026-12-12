@@ -28,8 +28,9 @@ import (
 
 // Condition reasons.
 const (
-	ReasonAggregated  = "Aggregated"
-	ReasonInvalidSpec = "InvalidSpec"
+	ReasonAggregated     = "Aggregated"
+	ReasonInvalidSpec    = "InvalidSpec"
+	ReasonSnapshotFailed = "SnapshotFailed"
 )
 
 // ClusterViewReconciler aggregates Nodes and Pods into ClusterView status.
@@ -65,42 +66,54 @@ func (r *ClusterViewReconciler) Reconcile(ctx context.Context, req reconcile.Req
 
 	now := r.now()
 	interval := cv.Spec.RefreshIntervalOrDefault()
-	desired := cv.Status.DeepCopy()
-	desired.ObservedGeneration = cv.Generation
 
 	filter, err := cluster.FilterFromSpec(cv.Spec)
 	if err != nil {
-		// Terminal until the spec changes (which triggers a new reconcile), so don't requeue.
+		// The summary can't be computed for this generation, so none is reported: the counts
+		// are cleared rather than left over from the previous spec. Terminal until the spec
+		// changes (which triggers a new reconcile), so no requeue and no heartbeat writes.
+		desired := cv.Status.DeepCopy()
+		clearSummary(desired)
+		desired.ObservedGeneration = cv.Generation
 		meta.SetStatusCondition(&desired.Conditions, metav1.Condition{
 			Type: cvv1.ConditionReady, Status: metav1.ConditionFalse, ObservedGeneration: cv.Generation,
 			Reason: ReasonInvalidSpec, Message: err.Error(),
 		})
-		if _, err := r.writeStatus(ctx, &cv, desired, now, interval); apierrors.IsConflict(err) {
-			return reconcile.Result{RequeueAfter: time.Second}, nil
-		} else if err != nil {
-			return reconcile.Result{}, err
-		}
-		return reconcile.Result{}, nil
+		_, err := r.writeStatus(ctx, &cv, desired, now, 0)
+		return conflictAsRequeue(ctx, reconcile.Result{}, err)
 	}
 
 	snap, err := (&cluster.Reader{Client: r.Client, Now: r.Now}).Snapshot(ctx, filter)
 	if err != nil {
-		return reconcile.Result{}, fmt.Errorf("building snapshot: %w", err) // retried with backoff
+		// Report the failure in status (best effort) and return the error so the request is
+		// retried with backoff. The previous summary and observedGeneration are kept: they are
+		// still the last successfully computed values, and Ready=False marks them as such.
+		desired := cv.Status.DeepCopy()
+		meta.SetStatusCondition(&desired.Conditions, metav1.Condition{
+			Type: cvv1.ConditionReady, Status: metav1.ConditionFalse, ObservedGeneration: cv.Generation,
+			Reason: ReasonSnapshotFailed, Message: err.Error(),
+		})
+		if _, werr := r.writeStatus(ctx, &cv, desired, now, 0); werr != nil {
+			log.Error(werr, "recording snapshot failure in status")
+		}
+		return reconcile.Result{}, fmt.Errorf("building snapshot: %w", err)
 	}
+
+	desired := cv.Status.DeepCopy()
+	desired.ObservedGeneration = cv.Generation
 	applySnapshot(desired, snap)
+	msg := fmt.Sprintf("Observing %d nodes and %d pods", snap.Summary.Nodes, snap.Summary.Pods)
+	if desired.NodesOmitted > 0 {
+		msg += fmt.Sprintf("; status.nodes lists the first %d nodes by name (%d omitted)", cvv1.MaxStatusNodes, desired.NodesOmitted)
+	}
 	meta.SetStatusCondition(&desired.Conditions, metav1.Condition{
 		Type: cvv1.ConditionReady, Status: metav1.ConditionTrue, ObservedGeneration: cv.Generation,
-		Reason: ReasonAggregated, Message: fmt.Sprintf("Observing %d nodes and %d pods", snap.Summary.Nodes, snap.Summary.Pods),
+		Reason: ReasonAggregated, Message: msg,
 	})
 
 	wrote, err := r.writeStatus(ctx, &cv, desired, now, interval)
-	if apierrors.IsConflict(err) {
-		// Our cached copy was stale; retry shortly with the fresh object. Not an error.
-		log.V(1).Info("status update conflict, requeueing")
-		return reconcile.Result{RequeueAfter: time.Second}, nil
-	}
 	if err != nil {
-		return reconcile.Result{}, err
+		return conflictAsRequeue(ctx, reconcile.Result{}, err)
 	}
 	next := interval
 	if !wrote && cv.Status.LastSyncTime != nil {
@@ -110,11 +123,22 @@ func (r *ClusterViewReconciler) Reconcile(ctx context.Context, req reconcile.Req
 	return reconcile.Result{RequeueAfter: next}, nil
 }
 
-// writeStatus updates status if its content changed, or if the last write is older than the
-// refresh interval (heartbeat), and reports whether it wrote. lastSyncTime is excluded from the
-// change comparison.
-func (r *ClusterViewReconciler) writeStatus(ctx context.Context, cv *cvv1.ClusterView, desired *cvv1.ClusterViewStatus, now time.Time, interval time.Duration) (bool, error) {
-	if !statusChanged(&cv.Status, desired) && cv.Status.LastSyncTime != nil && now.Sub(cv.Status.LastSyncTime.Time) < interval {
+// conflictAsRequeue turns a status-update Conflict (the cached object was stale) into a short
+// requeue instead of an error; any other err is returned as is, and a nil err returns res.
+func conflictAsRequeue(ctx context.Context, res reconcile.Result, err error) (reconcile.Result, error) {
+	if apierrors.IsConflict(err) {
+		logf.FromContext(ctx).V(1).Info("status update conflict, requeueing")
+		return reconcile.Result{RequeueAfter: time.Second}, nil
+	}
+	return res, err
+}
+
+// writeStatus updates status if its content changed or, when heartbeat is positive, if the last
+// write is older than heartbeat; it reports whether it wrote. lastSyncTime is excluded from the
+// change comparison and set on every write.
+func (r *ClusterViewReconciler) writeStatus(ctx context.Context, cv *cvv1.ClusterView, desired *cvv1.ClusterViewStatus, now time.Time, heartbeat time.Duration) (bool, error) {
+	due := heartbeat > 0 && (cv.Status.LastSyncTime == nil || now.Sub(cv.Status.LastSyncTime.Time) >= heartbeat)
+	if !statusChanged(&cv.Status, desired) && !due {
 		return false, nil
 	}
 	desired.LastSyncTime = &metav1.Time{Time: now}
@@ -151,10 +175,23 @@ func applySnapshot(st *cvv1.ClusterViewStatus, snap cluster.Snapshot) {
 		Failed:    int32(s.PodPhases[string(corev1.PodFailed)]),
 		Unknown:   int32(s.PodPhases[string(corev1.PodUnknown)]),
 	}
-	st.Nodes = make([]cvv1.NodeSummary, 0, len(snap.Nodes))
-	for _, n := range snap.Nodes {
+	// snap.Nodes is sorted by name, so the first MaxStatusNodes are kept.
+	listed := snap.Nodes[:min(len(snap.Nodes), cvv1.MaxStatusNodes)]
+	st.Nodes = make([]cvv1.NodeSummary, 0, len(listed))
+	for _, n := range listed {
 		st.Nodes = append(st.Nodes, cvv1.NodeSummary{Name: n.Name, Ready: n.Ready, PodCount: int32(n.PodCount)})
 	}
+	st.NodesOmitted = int32(len(snap.Nodes) - len(listed))
+}
+
+// clearSummary zeroes every aggregated field, leaving conditions, observedGeneration and
+// lastSyncTime alone.
+func clearSummary(st *cvv1.ClusterViewStatus) {
+	st.NodeCount, st.ReadyNodes, st.NotReadyNodes = 0, 0, 0
+	st.PodCount, st.UnscheduledPods = 0, 0
+	st.PodPhases = cvv1.PodPhaseCounts{}
+	st.Nodes = nil
+	st.NodesOmitted = 0
 }
 
 func (r *ClusterViewReconciler) now() time.Time {
@@ -169,12 +206,17 @@ func (r *ClusterViewReconciler) now() time.Time {
 // nodeName; node readiness and labels): if the summary starts reading another field, the
 // predicates must pass changes to it too.
 func (r *ClusterViewReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	return r.setup(mgr, r)
+}
+
+// setup wires the watches to rec, which must reconcile ClusterViews like r does (tests wrap r).
+func (r *ClusterViewReconciler) setup(mgr ctrl.Manager, rec reconcile.Reconciler) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&cvv1.ClusterView{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		Watches(&corev1.Node{}, handler.EnqueueRequestsFromMapFunc(r.allViews), builder.WithPredicates(nodeSummaryChanged)).
 		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.viewsForPod), builder.WithPredicates(podSummaryChanged)).
 		Named("clusterview").
-		Complete(r)
+		Complete(rec)
 }
 
 func (r *ClusterViewReconciler) allViews(ctx context.Context, _ client.Object) []reconcile.Request {

@@ -204,8 +204,9 @@ spec:
                 format: int32
                 type: integer
               nodes:
-                description: Nodes lists the selected nodes with their readiness and
-                  pod count, sorted by name.
+                description: |-
+                  Nodes lists the selected nodes with their readiness and pod count, sorted by name. At most
+                  MaxStatusNodes are listed; see NodesOmitted.
                 items:
                   description: NodeSummary is the per-node part of the aggregated
                     status.
@@ -221,10 +222,17 @@ spec:
                   - name
                   - ready
                   type: object
+                maxItems: 5000
                 type: array
                 x-kubernetes-list-map-keys:
                 - name
                 x-kubernetes-list-type: map
+              nodesOmitted:
+                description: |-
+                  NodesOmitted counts selected nodes not listed in Nodes because of the MaxStatusNodes
+                  limit. They are still included in the counts above.
+                format: int32
+                type: integer
               notReadyNodes:
                 format: int32
                 type: integer
