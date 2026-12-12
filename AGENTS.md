@@ -63,8 +63,8 @@ Report test results faithfully, including failures. For UI changes, check them i
 - **Portability:** the Makefile must work with GNU make 3.81 (stock macOS) and 4.x. Shell
   scripts must run on bash 3.2 (stock macOS) and pass shellcheck: no `mapfile`, expand
   possibly-empty arrays as `${a[@]+"${a[@]}"}`. Test scripts in `hack/release-scripts_test.sh`.
-- **Docs:** update `README.md` in the same PR when behavior, commands, limits or the release
-  process change. `CHANGELOG.md` is generated at release time; don't write one.
+- **Docs:** update `README.md` in the same PR when behavior, commands or limits change, and
+  `docs/RELEASING.md` when the delivery pipeline, versioning or repository settings change. `CHANGELOG.md` is generated at release time; don't write one.
 
 ## Safety
 
@@ -81,7 +81,9 @@ Report test results faithfully, including failures. For UI changes, check them i
 ## Gotchas
 
 - `kubectl port-forward` exits when its pod is replaced; use `make port-forward`, which
-  reconnects.
+  reconnects. Restart a running `make port-forward` after pulling changes to
+  `hack/port-forward.sh`: bash reads scripts as it executes them, so editing one under a running
+  loop breaks the loop.
 - kind images accumulate on Docker's disk; if `kind load` fails with "no space left on
   device", recreate the cluster (`make kind-down kind-up`) rather than deleting unrelated
   Docker data.

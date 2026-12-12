@@ -37,10 +37,11 @@ live pod logs.
 6. [The ClusterView resource](#the-clusterview-resource)
 7. [HTTP API](#http-api)
 8. [Architecture](#architecture)
-9. [Design decisions and tradeoffs](#design-decisions-and-tradeoffs)
-10. [Testing, CI and releases](#testing-ci-and-releases)
-11. [Supported scale and limits](#supported-scale-and-limits)
-12. [Limitations and future work](#limitations-and-future-work)
+9. [Security](#security)
+10. [Design decisions and tradeoffs](#design-decisions-and-tradeoffs)
+11. [Testing, CI and releases](#testing-ci-and-releases)
+12. [Supported scale and limits](#supported-scale-and-limits)
+13. [Limitations and future work](#limitations-and-future-work)
 
 ---
 
@@ -151,7 +152,7 @@ kubectl wait --for=condition=Established crd/clusterviews.clusterview.example.co
 kubectl apply -f deploy/samples/
 ```
 
-**From a release:** each release (see [the pipeline](#pull-request--main--release-pipeline))
+**From a release:** each release (see [the release pipeline](docs/RELEASING.md))
 attaches an `install.yaml` that's pinned to the signed image digest, the samples and the full
 `CHANGELOG.md`. The `latest` URLs always point at the newest release; replace
 `latest/download` with `download/vX.Y.Z` to pin one:
@@ -350,120 +351,7 @@ curl -sN "localhost:8080/api/namespaces/default/pods/web-0/logs?follow=true"
   something changed (coalesced to at most once per second). Clients then re-fetch the view
   they're showing.
 
-## Design decisions and tradeoffs
-
-**`refreshInterval` is a heartbeat, not a poll.** Status updates are event-driven: a Node or
-Pod change enqueues the affected views right away, without waiting for the interval. How long
-status takes to converge depends on the workload (API-server latency, watch delivery,
-workqueue depth, other churn). The e2e test checks that a new pod shows up within 15s on a view
-with a 1-minute interval. That limit leaves room for normal variance in CI while staying well
-below the resync, so a pass proves the watch path. It isn't a latency guarantee.
-`refreshInterval` is `RequeueAfter`, a periodic resync that also
-refreshes `lastSyncTime`. Status is only written when its content changes or the interval has
-elapsed, so API-server writes scale with real changes, not with pod churn.
-*Tradeoff:* `lastSyncTime` means "last write", not "last time we looked". I chose that to avoid
-writing identical status every few seconds in a busy cluster.
-
-**Predicates cut most of the event volume.** Pod updates only trigger reconciles when `phase`
-or `nodeName` changes. Node updates only trigger when readiness or labels change. Kubelet
-heartbeats and restart-count bumps can't change the CR summary, so they're dropped. The
-workqueue further dedups bursts per view. The UI still shows restart counts because it reads
-the cache directly and uses its own (unfiltered) change signal.
-
-**Status writes use `Update`, not a merge patch.** My first version used a JSON merge patch.
-The envtest suite caught that a merge patch sends only *changed* fields, so a first write
-containing zero-valued counters was rejected by the CRD schema. That's a bug the fake client
-didn't reproduce. `Status().Update` sends the full status and carries `resourceVersion`, so a
-write based on a stale cached object fails with a Conflict, which is requeued after one
-second rather than reported as an error. Conflicts are rare because this controller is the
-only status writer.
-
-**Status is bounded.** It holds per-node summaries (name, ready, pod count) but never pod
-lists, which would grow with the cluster toward etcd's ~1.5 MiB object limit. Per-pod detail
-lives in the API. `status.nodes` lists at most 5,000 nodes (Kubernetes' tested limit, enforced
-by the CRD schema); beyond that it keeps the first 5,000 by name, `status.nodesOmitted` counts
-the rest, and the counts still cover every node.
-
-**Cluster-scoped CRD.** A ClusterView describes nodes, which are cluster-scoped, and pods
-across namespaces, so it can't meaningfully live in one namespace. It also keeps RBAC simple:
-one ClusterRole.
-
-**Caching choices.**
-- Pods are cached cluster-wide, because a node's "requested" figure needs every pod on that
-  node regardless of a view's namespace filter. That makes the pod cache the dominant memory
-  cost, so Pods and Nodes are cached **trimmed to the fields ClusterView reads**
-  (`cluster.TrimPod` / `TrimNode`; a test proves every derived value is unchanged by the trim).
-  Measured with a realistic Deployment pod (two containers, an init container, env, volumes,
-  probes, annotations), a cached pod costs about 5.7 KB instead of 21.8 KB with only managed
-  fields stripped, and a node about 5.4 KB instead of 16.5 KB, mostly because the kubelet's
-  image list is dropped (benchmark: `go test ./internal/cluster -run '^$' -bench
-  CachedBytesPerObject`). The cost: any new Pod or Node field the code reads has to be added
-  to the trim, or it reads as empty.
-- Aggregation reads from the cache **without deep copies** (`client.UnsafeDisableDeepCopy`):
-  `Build` and the `Convert*` functions never modify their inputs, so each reconcile and API
-  request reads the cached objects directly instead of copying every pod first. The cost is a
-  contract every future reader of those objects must keep: never mutate them.
-- A field index on `spec.nodeName` makes "pods on this node" an indexed lookup instead of a
-  full scan.
-- **Events are deliberately not cached.** They're high-volume and only needed when someone
-  opens a node or pod, so they're fetched on demand with a field selector (`list` only, no
-  `watch`).
-- Pod logs go through a client-go clientset (`pods/log` is a subresource stream the cached
-  client can't serve). A non-follow request is capped at 4 MiB and 30s. A followed stream has
-  no overall limit, since it lasts as long as someone watches, but opening it must succeed
-  within 10s, it flushes chunk by chunk, and like the SSE stream it is dropped once a single
-  write has been blocked for 30s (a client that stopped reading). Event lists time out after
-  10s.
-
-**Least-privilege RBAC.** The ClusterRole is generated from `+kubebuilder:rbac` markers next to
-the code that needs each permission, and `hack/e2e.sh` asserts both what the service account
-can and can't do with `kubectl auth can-i`.
-
-| Permission | Why |
-|---|---|
-| `nodes`, `pods`: list, watch | Informer cache. No `get`: cached reads never hit the API |
-| `clusterviews`: list, watch | Informer cache for the reconciler and `?view=` |
-| `clusterviews/status`: update | Writing status. No write access to spec |
-| `pods/log`: get | Log viewer (can be disabled with `--enable-pod-logs=false`) |
-| `events`: list | Node/pod events on demand. No watch, no create |
-| `leases` (own namespace): get, create, update | Leader election |
-| `events` (own namespace): create, patch | Leader-election events |
-
-Secrets, ConfigMaps, and any write to workloads or to ClusterView spec are denied (asserted in
-e2e).
-
-**Single process vs. separate API deployment.** Running the API in the operator process halves
-the number of caches and watches, and gives one thing to deploy and secure. A separate
-read-only API deployment would allow independent scaling and a smaller blast radius for a
-public endpoint. That's worth doing if the UI is exposed widely, but it was unnecessary
-complexity here.
-
-**SSE sends invalidations, not data.** The server says "something changed" and clients
-re-fetch whatever view and node they're showing. This keeps the hub filter-agnostic and
-stateless. The cost is one extra request per update per client, which is acceptable with
-coalescing to at most once per second. WebSockets would add complexity with no benefit,
-because traffic is one-way. The page also refreshes every 15 seconds regardless, which keeps
-Kubernetes Events (not watched, so they produce no notifications) and quiet clusters current,
-and covers proxies that block SSE. Refreshes redraw only what changed, relative times tick on
-their own, and an open pod dialog updates in place without interrupting its log stream.
-
-**Vanilla JS UI, no build step.** It's about 500 lines of plain JS, so there's no Node
-toolchain in the build, image or CI (its syntax is still linted, with esbuild via `go run`).
-API data is only ever inserted with `textContent`, never `innerHTML`.
-
-**"Requested" is an approximation** of scheduler accounting:
-`max(sum(containers), max(initContainers)) + overhead`, excluding Succeeded/Failed pods. It
-ignores sidecar (restartable init) containers. Actual *usage* would need metrics-server, which
-isn't guaranteed to be installed. I chose requests vs. allocatable because that's what decides
-whether a pod can be scheduled.
-
-**Hardened runtime.** The image is distroless, static, nonroot (UID 65532) and about 50 MB.
-It runs with a read-only root filesystem, all capabilities dropped and the RuntimeDefault
-seccomp profile, in a namespace that enforces Pod Security `restricted`. Readiness waits for
-the informer cache to sync, so a new replica never serves an empty cluster. The leader lease
-is released on shutdown for fast handover during rollouts.
-
-### Security
+## Security
 
 ClusterView is **designed to be deployed behind an authenticating gateway**. The UI and API are
 unauthenticated, read-only views of cluster state, including pod logs from every namespace, and
@@ -483,6 +371,157 @@ cluster-wide read access to nodes, pods, events and logs.
 Built-in authentication is deliberately out of scope (see
 [Limitations](#limitations-and-future-work)).
 
+## Design decisions and tradeoffs
+
+The decisions at a glance; each is explained below.
+
+| Decision | Instead of | Why | Cost |
+|---|---|---|---|
+| [Event-driven status, `refreshInterval` as a heartbeat](#heartbeat) | Polling every interval | Status follows changes immediately; writes scale with real changes | `lastSyncTime` means "last write"; one heartbeat write per view per interval |
+| [Predicates on Node/Pod watches](#predicates) | Reconciling on every update | Drops kubelet heartbeats and restart bumps, most of the event volume | A new status field must be added to the predicates too |
+| [`Status().Update` with conflict requeue](#status-update) | JSON merge patch | Full status each write; stale writes fail instead of clobbering | Conflicts after our own writes, retried after 1s |
+| [Bounded status](#bounded-status) | Pod lists in status | Stays far below etcd's object limit | Per-pod detail only via the API |
+| [Cluster-scoped CRD](#cluster-scoped) | Namespaced CRD | Describes nodes and pods across namespaces; one ClusterRole | Needs cluster-level RBAC to create views |
+| [Trimmed cache, no deep copies](#caching) | Full objects, copied per read | ~74% less memory per pod; no per-request copy | New fields must be added to the trim; readers must never mutate |
+| [Events fetched on demand](#caching) | Caching or watching Events | No high-volume cache; `list` only | Full list per request, then newest 100 |
+| [Generated least-privilege RBAC](#rbac) | Hand-written roles | Permissions live next to the code that needs them; e2e asserts denials | Every new API call needs a marker, or it fails with Forbidden at runtime |
+| [API in the operator process](#single-process) | Separate API Deployment | One cache, one thing to deploy and secure | API and controller scale and fail together |
+| [One replica](#replicas) | Several replicas | Half the memory; one consistent cache for the UI | A restart is a short outage of the API |
+| [SSE invalidations + refetch](#sse) | Pushing data, or WebSockets | Stateless, filter-agnostic hub | Each tab refetches on change (measured below) |
+| [Vanilla JS, no build step](#vanilla-js) | React or similar | No Node toolchain anywhere | Hand-written DOM code |
+| [Requests vs. allocatable](#requested) | Measured usage | Works without metrics-server; it's what scheduling uses | Approximate for sidecars |
+
+<a id="heartbeat"></a>**`refreshInterval` is a heartbeat, not a poll.** Status updates are
+event-driven: a Node or Pod change enqueues the affected views right away, without waiting for
+the interval. `refreshInterval` is `RequeueAfter`, a periodic resync that also refreshes
+`lastSyncTime`. Status is only written when its content changes or the interval has elapsed,
+so API-server writes scale with real changes, not with pod churn. *Tradeoffs:* `lastSyncTime`
+means "last write", not "last time we looked", which avoids writing identical status every few
+seconds in a busy cluster. The heartbeat itself still costs one write per view per interval
+(the full status, including `status.nodes`), so many views at the 5s minimum add up; the 30s
+default keeps that small. While a view's spec is invalid there is no heartbeat at all.
+
+<a id="predicates"></a>**Predicates cut most of the event volume.** Pod updates only trigger reconciles when `phase`
+or `nodeName` changes. Node updates only trigger when readiness or labels change. Kubelet
+heartbeats and restart-count bumps can't change the CR summary, so they're dropped. The
+workqueue further dedups bursts per view. The UI still shows restart counts because it reads
+the cache directly and uses its own (unfiltered) change signal.
+
+<a id="status-update"></a>**Status writes use `Update`, not a merge patch.** My first version used a JSON merge patch.
+The envtest suite caught that a merge patch sends only *changed* fields, so a first write
+containing zero-valued counters was rejected by the CRD schema. That's a bug the fake client
+didn't reproduce. `Status().Update` sends the full status and carries `resourceVersion`, so a
+write based on a stale cached object fails with a Conflict, which is requeued after one
+second rather than reported as an error. This controller is the only status writer, so
+conflicts come from its own previous write: an event can reconcile a view before the cache has
+seen the resourceVersion that write produced. The 1s retry resolves that with the fresh object.
+
+<a id="bounded-status"></a>**Status is bounded.** It holds per-node summaries (name, ready, pod count) but never pod
+lists, which would grow with the cluster toward etcd's ~1.5 MiB object limit. Per-pod detail
+lives in the API. `status.nodes` lists at most 5,000 nodes (Kubernetes' tested limit, enforced
+by the CRD schema); beyond that it keeps the first 5,000 by name, `status.nodesOmitted` counts
+the rest, and the counts still cover every node.
+
+<a id="cluster-scoped"></a>**Cluster-scoped CRD.** A ClusterView describes nodes, which are cluster-scoped, and pods
+across namespaces, so it can't meaningfully live in one namespace. It also keeps RBAC simple:
+one ClusterRole.
+
+<a id="caching"></a>**Caching choices.**
+- Pods are cached cluster-wide, because a node's "requested" figure needs every pod on that
+  node regardless of a view's namespace filter. That makes the pod cache the dominant memory
+  cost, so Pods and Nodes are cached **trimmed to the fields ClusterView reads**
+  (`cluster.TrimPod` / `TrimNode`; a test proves every derived value is unchanged by the trim).
+  Measured with a realistic Deployment pod (two containers, an init container, env, volumes,
+  probes, annotations), a cached pod costs about 5.7 KB instead of 21.8 KB with only managed
+  fields stripped, and a node about 5.4 KB instead of 16.5 KB, mostly because the kubelet's
+  image list is dropped (benchmark: `go test ./internal/cluster -run '^$' -bench
+  CachedBytesPerObject`). The cost: any new Pod or Node field the code reads has to be added
+  to the trim, or it reads as empty.
+- Aggregation reads from the cache **without deep copies** (`client.UnsafeDisableDeepCopy`):
+  `Build` and the `Convert*` functions never modify their inputs, so each reconcile and API
+  request reads the cached objects directly instead of copying every pod first. The cost is a
+  contract every future reader of those objects must keep: never mutate them.
+- A field index on `spec.nodeName` makes "pods on this node" an indexed lookup instead of a
+  full scan.
+- **Events are deliberately not cached.** They're high-volume and only needed when someone
+  opens a node or pod, so they're fetched on demand with a field selector (`list` only, no
+  `watch`). The API server can't sort Events by time, so the full matching list is fetched,
+  sorted newest first and cut to 100; a server-side `limit` would drop arbitrary events rather
+  than the oldest.
+- Pod logs go through a client-go clientset (`pods/log` is a subresource stream the cached
+  client can't serve). A non-follow request is capped at 4 MiB and 30s. A followed stream has
+  no overall limit, since it lasts as long as someone watches, but opening it must succeed
+  within 10s, it flushes chunk by chunk, and like the SSE stream it is dropped once a single
+  write has been blocked for 30s (a client that stopped reading). Event lists time out after
+  10s.
+
+<a id="rbac"></a>**Least-privilege RBAC.** The ClusterRole is generated from `+kubebuilder:rbac` markers next to
+the code that needs each permission, and `hack/e2e.sh` asserts both what the service account
+can and can't do with `kubectl auth can-i`.
+
+| Permission | Why |
+|---|---|
+| `nodes`, `pods`: list, watch | Informer cache. No `get`: cached reads never hit the API |
+| `clusterviews`: list, watch | Informer cache for the reconciler and `?view=` |
+| `clusterviews/status`: update | Writing status. No write access to spec |
+| `pods/log`: get | Log viewer (can be disabled with `--enable-pod-logs=false`) |
+| `events`: list | Node/pod events on demand. No watch, no create |
+| `leases` (own namespace): get, create, update | Leader election |
+| `events` (own namespace): create, patch | Leader-election events |
+
+Secrets, ConfigMaps, and any write to workloads or to ClusterView spec are denied (asserted in
+e2e).
+
+<a id="single-process"></a>**Single process vs. separate API deployment.** Running the API in the operator process halves
+the number of caches and watches, and gives one thing to deploy and secure. A separate
+read-only API deployment would allow independent scaling and a smaller blast radius for a
+public endpoint. That's worth doing if the UI is exposed widely, but it was unnecessary
+complexity here.
+
+<a id="replicas"></a>**One replica, leader election on.** Leader election makes running two
+replicas safe (only the leader reconciles; every replica serves the API from its own cache),
+but the Deployment runs one. Each replica holds the whole trimmed cache, and two caches
+converge independently, so a browser bounced between replicas could briefly see a node or pod
+appear and disappear. A restart or upgrade is a few seconds of API outage, which the UI rides
+out (requests retry, the live stream reconnects, and the page reloads if the build changed).
+For an HA API, raise `replicas` and add session affinity on the Service.
+
+<a id="filters"></a>**What a view counts.** `namespaces` limits which pods are counted;
+`nodeSelector` limits which nodes are, and therefore which scheduled pods. Pods scheduled on a
+node outside the selector are not counted, and neither are pods on a node the cache doesn't
+know yet. Unscheduled (Pending) pods in matching namespaces are counted, since they have no
+node to filter on, and reported separately as `unscheduledPods`. A node's "requested" figure
+always includes pods from every namespace, because it describes pressure on the node.
+
+<a id="sse"></a>**SSE sends invalidations, not data.** The server says "something changed" and clients
+re-fetch whatever view and node they're showing. This keeps the hub filter-agnostic and
+stateless. The cost is one refetch per change per open tab, at most once per second. Measured,
+`/api/cluster` is about 1.3–1.5 KB per node (uncompressed), so on a busy 1,000-node cluster each
+open tab pulls up to about 1.5 MB/s. That's fine for a handful of operators; for more, the next
+steps are gzip on JSON responses and one shared snapshot per view per change instead of one per
+request (see [Limitations](#limitations-and-future-work)). WebSockets would add complexity with no benefit,
+because traffic is one-way. The page also refreshes every 15 seconds regardless, which keeps
+Kubernetes Events (not watched, so they produce no notifications) and quiet clusters current,
+and covers proxies that block SSE. Refreshes redraw only what changed, relative times tick on
+their own, and an open pod dialog updates in place without interrupting its log stream.
+
+<a id="vanilla-js"></a>**Vanilla JS UI, no build step.** It's about 700 lines of plain JS, so there's no Node
+toolchain in the build, image or CI (its syntax is still linted, with esbuild via `go run`).
+API data is only ever inserted with `textContent`, never `innerHTML`.
+
+<a id="requested"></a>**"Requested" is an approximation** of scheduler accounting:
+`max(sum(containers), max(initContainers)) + overhead`, excluding Succeeded/Failed pods.
+Sidecar (restartable init) containers are counted like ordinary init containers, inside the
+init maximum rather than added to the sum, which under-counts pods that use them. Actual *usage* would need metrics-server, which
+isn't guaranteed to be installed. I chose requests vs. allocatable because that's what decides
+whether a pod can be scheduled.
+
+**Hardened runtime.** The image is distroless, static, nonroot (UID 65532) and about 50 MB.
+It runs with a read-only root filesystem, all capabilities dropped and the RuntimeDefault
+seccomp profile, in a namespace that enforces Pod Security `restricted`. Readiness waits for
+the informer cache to sync, so a new replica never serves an empty cluster. The leader lease
+is released on shutdown for fast handover during rollouts.
+
 ## Testing, CI and releases
 
 | Layer | What it covers | Where |
@@ -494,108 +533,23 @@ Built-in authentication is deliberately out of scope (see
 | Release scripts | Commit-message validation (hook and range modes), version bumps from commit types and breaking-change footers, first release 0.1.0, semver ordering, idempotent re-runs, release-notes grouping by type and PR links (42 checks in throwaway git repos) | `hack/release-scripts_test.sh` |
 | Fuzz | `FuzzBuild`: random clusters (quantities, phases, restarts, unscheduled and dangling pods) must keep the aggregation invariants (values within caps, counts add up, filter doesn't change node requests). `FuzzHandler`: arbitrary paths and queries never panic or produce a 5xx, and `/api/` errors are always JSON. Runs 30s per target in CI; failing inputs are uploaded and, once committed under `testdata/fuzz/`, replayed by every `go test` | `internal/cluster`, `internal/server` |
 
-### Pull request → main → release pipeline
+**Latency check.** How long status takes to converge after a change depends on the workload
+(API-server latency, watch delivery, workqueue depth, other churn). The e2e test checks that a
+new pod shows up within 15s on a view with a 1-minute interval: room for normal variance in CI
+while staying well below the resync, so a pass proves the watch path. It isn't a latency
+guarantee.
 
-```
- pull request (opened / updated)
-   └─ ci.yml → checks.yml, on GitHub's merge of the PR into main
-        ├─ verify: generated-file drift, lint, unit + envtest + script tests
-        ├─ fuzz:   30s per fuzz target
-        └─ e2e:    build image, deploy to kind, hack/e2e.sh
-
- pull request merged into main (by a person, or by GitHub auto-merge / merge queue)
-   └─ push to main → tag-release.yml
-        tag     : next semver from the Conventional Commits since the last release,
-                  annotated tag on that commit (the PR is looked up for the notes)
-        release : release.yml: make verify on that commit, image, signature, notes, GitHub release
-```
-
-Nothing is merged automatically by these workflows; merging stays a pull request decision. To
-make passing checks a precondition, `hack/github-setup.sh` requires the check runs
-`checks / Generate, lint, test`, `checks / Fuzz`, `checks / Build image and e2e on kind` and
-`Commit messages` on `main`. GitHub's own "auto-merge" option and the merge
-queue (`merge_group` is already handled by `ci.yml`) work with this unchanged.
-
-**Commit messages** follow [Conventional Commits](https://www.conventionalcommits.org):
-`type(scope): description`, where type is one of `feat`, `fix`, `docs`, `refactor`, `perf`,
-`test`, `build`, `ci`, `chore`, `revert` or `style`, and the scope is optional. They're
-checked by the `commit-msg` hook (`make hooks`) and by the required *Commit messages* check on
-every pull request (`hack/check-commits.sh`). Dependabot writes `build(deps):` and `ci(deps):`
-messages.
-
-**Versioning** (`hack/next-version.sh`, [semver](https://semver.org)), from the commits since
-the last release:
-
-| Commits include | Bump | Example |
-|---|---|---|
-| a breaking change: `type!:` or a `BREAKING CHANGE:` footer | major | 0.4.2 → 1.0.0 |
-| a `feat` | minor | 0.4.2 → 0.5.0 |
-| anything else | patch | 0.4.2 → 0.4.3 |
-
-The first release is **0.1.0**. *Tag release* runs on every push to `main`, i.e. every merged
-pull request, whatever the merge method. A manual run (`workflow_dispatch`) does the same for
-the current `main`. Tagging is idempotent: an already-tagged commit is skipped. Run
-`make version` to see what the current checkout would be released as.
-
-**One version, everywhere.** `internal/version` holds `Version`, `Commit` and `BuildDate`,
-set at link time with `-ldflags -X`:
-
-| Build | Version |
-|---|---|
-| Release (`release.yml`) | the tag's semver, e.g. `0.3.0`, with the tagged commit and its commit time (so rebuilds are reproducible) |
-| `make build` / `docker-build` / `dev` / `run` | `git describe`, e.g. `0.3.0`, `0.3.0-4-gabc1234` or `0.3.0-dirty`; `0.0.0-dev.<sha>` before the first tag |
-| plain `go build` | `dev` |
-
-It's exposed as `clusterview --version`, in the startup log, in the API server User-Agent
-(`clusterview/0.3.0`, visible in audit logs), at `GET /api/version`, in the UI header, in the
-`clusterview_build_info{version,commit}` metric, in OCI image labels and in the manifests'
-`app.kubernetes.io/version` label. e2e asserts that the API and the label both match the
-version the image was built with.
-
-**Releases** (`release.yml`; called by tag-release, or by pushing a `vX.Y.Z` tag by hand):
-- Builds `linux/amd64` + `linux/arm64` images, cross-compiled rather than emulated, and pushes
-  them to `ghcr.io/<owner>/<repo>` as `X.Y.Z`, `X.Y` and `latest`, with SBOM and provenance
-  attestations.
-- Signs the image keylessly with cosign.
-- Publishes a GitHub release titled `ClusterView X.Y.Z` with a digest-pinned `install.yaml`,
-  the sample ClusterViews, and summarized release notes from `hack/release-notes.sh`. The notes
-  have a headline for the kind of release, a one-line summary ("4 commits from 1 merged
-  branch: 1 addition, 2 fixes, …" plus diff stats), sections by commit type (Breaking changes,
-  Added, Fixed, Performance, Documentation, Maintenance) with the scope in bold, the merged
-  pull requests, install commands, the image digest and a compare link. Commits from before
-  the convention are grouped by their first word.
-- Runs `make verify` on the tagged commit first, because `main` may have moved since the pull
-  request's checks ran, so nothing is published without passing the gate. (Enable "Require
-  branches to be up to date" or the merge queue if you also want e2e to have run against the
-  exact merge commit.)
-- The notes list every pull request merged since the previous release, with links.
-- Attaches `CHANGELOG.md`: the notes of every release, newest first, generated from git
-  history by `hack/changelog.sh`. It isn't committed to the repository, since `main` only
-  changes through pull requests.
-
-**Repository settings:** run `hack/github-setup.sh` once, with `gh` authenticated as a repo
-admin. It is idempotent and sets:
-- default `GITHUB_TOKEN` permissions to read-only (every workflow job declares the permissions
-  it needs, e.g. `contents: write` to tag, `packages: write` to push images),
-- a ruleset on `main`: changes only through pull requests, the Checks jobs and *Commit
-  messages* must pass, no force pushes or deletion,
-- "Allow auto-merge" (opt-in per pull request) and deleting head branches after merge.
-
-Rulesets need a public repository or a paid plan. Making the GHCR package public is a manual
-step in the package settings; the script prints the link.
-
-Tags pushed with `GITHUB_TOKEN` don't trigger workflows, so *Tag release* calls the release
-workflow directly. Because it runs on the push to `main` rather than on a pull request event, it
-always runs with the base repository's token, including for merged pull requests from forks.
-That's why it doesn't need `pull_request_target`, which GitHub restricts on public repositories
-by default.
-
-Dependabot keeps Go modules, actions and the base image current.
-
-**Licensing:** the project is MIT. `make lint-licenses` (part of `make lint`, so it runs in CI
-and the pre-commit hook) fails the build if any dependency compiled into the binary has a
-forbidden, restricted, reciprocal or unknown license. Today every dependency is Apache-2.0,
-BSD or MIT/ISC. The image ships all third-party license texts under `/licenses`.
+**Delivery** (full reference: [docs/RELEASING.md](docs/RELEASING.md)):
+- Every pull request runs the checks above (lint, unit, envtest, fuzz, kind e2e) plus a
+  *Commit messages* check; all are required on `main`, which only changes through pull requests.
+- Merging a pull request releases it automatically. The version comes from the
+  [Conventional Commits](https://www.conventionalcommits.org) since the last release (breaking
+  → major, `feat` → minor, anything else → patch), and the release ships a signed multi-arch
+  image, a digest-pinned `install.yaml`, summarized notes and the full `CHANGELOG.md`.
+- One version string, set at link time, appears everywhere: `--version`, logs, User-Agent,
+  `/api/version`, the UI header, metrics and labels.
+- Licensing: MIT. `make lint` fails on any non-permissive dependency license, and the image
+  ships third-party license texts under `/licenses`.
 
 ## Supported scale and limits
 
@@ -606,7 +560,7 @@ cluster, not at those limits.
 
 **Memory sizing.** Live memory is about **40 MiB + 6 KB per pod + 6 KB per node**: the 40 MiB
 baseline is the operator's resident memory on a small cluster, and the per-object costs are the
-measured sizes of trimmed cached objects (see [Caching choices](#design-decisions-and-tradeoffs)).
+measured sizes of trimmed cached objects (see [Caching choices](#caching)).
 The default `limits.memory: 512Mi` with `GOMEMLIMIT=460MiB` covers clusters up to about
 **50,000 pods** (about 330 MiB live, 290 MiB of it cached objects), leaving about a third of
 the limit as headroom for the garbage collector. For larger clusters raise the limit by about 10 MiB per 1,000 pods and keep
@@ -646,9 +600,11 @@ requesting 1 PiB.
   (see [Security](#security)). A further step would be per-user authorization: forwarding the
   gateway's user identity and using SubjectAccessReview so each person only sees the
   namespaces and logs they could read with `kubectl`.
-- **Very large clusters:** `/api/cluster` returns all nodes in one response, and the
-  cluster-wide pod cache grows with pod count. For thousands of nodes I'd add pagination and
-  consider a metadata-only or namespace-scoped cache per view.
+- **Very large clusters:** `/api/cluster` returns every node in one uncompressed response
+  (about 1.5 KB per node), refetched by each open tab on change. For thousands of nodes I'd add
+  gzip, a shared per-view snapshot reused across requests and reconciles, and pagination. The
+  cache is already trimmed (see [Memory sizing](#supported-scale-and-limits)), but it still holds
+  every pod; namespace-scoped caches per view would bound that for filtered views.
 - **Real usage:** integrate metrics-server (when present) to show usage next to requests.
 - **Packaging:** Kustomize plus a single rendered `install.yaml` covers the requirement with no
   extra tooling. A Helm chart would be the next step for configurable installs (image, service
