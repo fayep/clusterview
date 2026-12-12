@@ -77,6 +77,10 @@ func fixtures() []client.Object {
 			Spec:       cvv1.ClusterViewSpec{Namespaces: []string{"default"}},
 		},
 		&cvv1.ClusterView{
+			ObjectMeta: metav1.ObjectMeta{Name: "pool-a"},
+			Spec:       cvv1.ClusterViewSpec{NodeSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"pool": "a"}}},
+		},
+		&cvv1.ClusterView{
 			ObjectMeta: metav1.ObjectMeta{Name: "broken"},
 			Spec: cvv1.ClusterViewSpec{NodeSelector: &metav1.LabelSelector{
 				MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "x", Operator: "Bogus"}},
@@ -157,11 +161,11 @@ func TestNode(t *testing.T) {
 func TestEvents(t *testing.T) {
 	h := newTestServer(t, fixtures()...)
 
-	evs := decode[[]Event](t, get(t, h, "/api/nodes/n1/events"))
+	evs := decode[[]event](t, get(t, h, "/api/nodes/n1/events"))
 	if len(evs) != 2 || evs[0].Reason != "Rebooted" {
 		t.Errorf("node events = %+v, want 2 sorted newest first", evs)
 	}
-	evs = decode[[]Event](t, get(t, h, "/api/namespaces/default/pods/web/events"))
+	evs = decode[[]event](t, get(t, h, "/api/namespaces/default/pods/web/events"))
 	if len(evs) != 1 || evs[0].Reason != "BackOff" || evs[0].Count != 1 {
 		t.Errorf("pod events = %+v", evs)
 	}
@@ -199,7 +203,7 @@ func TestVersion(t *testing.T) {
 func TestViewsAndStatic(t *testing.T) {
 	h := newTestServer(t, fixtures()...)
 	views := decode[[]viewInfo](t, get(t, h, "/api/views"))
-	if len(views) != 2 || views[0].Name != "broken" {
+	if len(views) != 3 || views[0].Name != "broken" {
 		t.Errorf("views = %+v", views)
 	}
 	rec := get(t, h, "/")
@@ -213,6 +217,7 @@ func TestViewsAndStatic(t *testing.T) {
 
 func TestStream(t *testing.T) {
 	s := New(Options{Log: logr.Discard(), LiveUpdateInterval: 10 * time.Millisecond})
+	s.live = true // the hub is driven by hand below instead of by informers
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go s.hub.Run(ctx)

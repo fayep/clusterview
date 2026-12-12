@@ -6,10 +6,12 @@ import (
 	"time"
 )
 
-// Hub fans out "something changed" signals to SSE subscribers. Signals are coalesced: no
-// matter how many informer events arrive, subscribers are notified at most once per interval.
-// Signals carry no data; subscribers re-fetch whatever they display.
-type Hub struct {
+// hub fans out "something changed" signals to SSE subscribers. Signals are coalesced: however
+// many notifications arrive, subscribers are signalled at most once per interval, and a
+// notification that arrives while a signal is being rate-limited is delivered when the interval
+// ends (so the last change is never lost). Signals carry no data; subscribers re-fetch whatever
+// they display.
+type hub struct {
 	interval time.Duration
 	notify   chan struct{}
 
@@ -17,21 +19,21 @@ type Hub struct {
 	subs map[chan struct{}]struct{}
 }
 
-// NewHub returns a hub that notifies subscribers at most once per interval.
-func NewHub(interval time.Duration) *Hub {
-	return &Hub{interval: interval, notify: make(chan struct{}, 1), subs: map[chan struct{}]struct{}{}}
+func newHub(interval time.Duration) *hub {
+	return &hub{interval: interval, notify: make(chan struct{}, 1), subs: map[chan struct{}]struct{}{}}
 }
 
 // Notify records that state changed. It never blocks.
-func (h *Hub) Notify() {
+func (h *hub) Notify() {
 	select {
 	case h.notify <- struct{}{}:
 	default: // a notification is already pending
 	}
 }
 
-// Subscribe returns a channel that receives a value after changes, and a cancel func.
-func (h *Hub) Subscribe() (<-chan struct{}, func()) {
+// Subscribe returns a channel that receives a value after changes, and a cancel func that must
+// be called when the subscriber goes away.
+func (h *hub) Subscribe() (<-chan struct{}, func()) {
 	ch := make(chan struct{}, 1)
 	h.mu.Lock()
 	h.subs[ch] = struct{}{}
@@ -44,9 +46,7 @@ func (h *Hub) Subscribe() (<-chan struct{}, func()) {
 }
 
 // Run delivers coalesced notifications until ctx is done.
-func (h *Hub) Run(ctx context.Context) {
-	t := time.NewTimer(0)
-	defer t.Stop()
+func (h *hub) Run(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
@@ -54,23 +54,23 @@ func (h *Hub) Run(ctx context.Context) {
 		case <-h.notify:
 		}
 		h.broadcast()
-		// Rate limit: events arriving during this window collapse into one pending notify.
-		t.Reset(h.interval)
+		// Notifications arriving during this pause collapse into the one pending in h.notify,
+		// which the next iteration delivers.
 		select {
 		case <-ctx.Done():
 			return
-		case <-t.C:
+		case <-time.After(h.interval):
 		}
 	}
 }
 
-func (h *Hub) broadcast() {
+func (h *hub) broadcast() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for ch := range h.subs {
 		select {
 		case ch <- struct{}{}:
-		default: // subscriber hasn't consumed the previous signal; one is enough
+		default: // the subscriber hasn't consumed the previous signal; one is enough
 		}
 	}
 }
