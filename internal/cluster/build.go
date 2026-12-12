@@ -59,7 +59,8 @@ func newPhaseMap() map[string]int {
 }
 
 // Build aggregates nodes and pods into a Snapshot. The snapshot does not list pods; use
-// Reader.NodeDetail for the pods on a node.
+// Reader.NodeDetail for the pods on a node. Build never modifies nodes or pods, which may be
+// shared with the informer cache (see Reader).
 func Build(nodes []corev1.Node, pods []corev1.Pod, f Filter, now time.Time) Snapshot {
 	snap := Snapshot{
 		GeneratedAt: now,

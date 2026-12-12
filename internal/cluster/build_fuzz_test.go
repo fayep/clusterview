@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"fmt"
+	"reflect"
 	"regexp"
 	"testing"
 	"time"
@@ -36,6 +37,18 @@ func FuzzBuild(f *testing.F) {
 
 		all := Build(nodes, pods, Filter{}, time.Unix(0, 0))
 		checkSnapshot(t, all)
+
+		// The cache stores trimmed objects (TrimPod/TrimNode); aggregation must not change.
+		tNodes, tPods := make([]corev1.Node, len(nodes)), make([]corev1.Pod, len(pods))
+		for i := range nodes {
+			tNodes[i] = *trimNode(t, &nodes[i])
+		}
+		for i := range pods {
+			tPods[i] = *trimPod(t, &pods[i])
+		}
+		if trimmed := Build(tNodes, tPods, Filter{}, time.Unix(0, 0)); !reflect.DeepEqual(all, trimmed) {
+			t.Fatalf("Build differs on trimmed objects:\n full:    %+v\n trimmed: %+v", all, trimmed)
+		}
 
 		filtered := Build(nodes, pods, Filter{Namespaces: []string{"ns-0"}}, time.Unix(0, 0))
 		checkSnapshot(t, filtered)

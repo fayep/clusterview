@@ -33,6 +33,10 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+            # Soft memory limit for the Go GC: keep at about 90% of resources.limits.memory, so
+            # the GC works harder before the container is OOM-killed.
+            - name: GOMEMLIMIT
+              value: 460MiB
           ports:
             - { name: http, containerPort: 8080 }
             - { name: probes, containerPort: 8081 }
@@ -44,9 +48,11 @@ spec:
           readinessProbe:
             httpGet: { path: /readyz, port: probes }
             periodSeconds: 10
+          # Sized for clusters up to about 50,000 pods: see "Supported scale and limits" in the
+          # README for the per-object costs. Raise the limit (and GOMEMLIMIT) for larger ones.
           resources:
-            requests: { cpu: 50m, memory: 64Mi }
-            limits: { memory: 256Mi }
+            requests: { cpu: 50m, memory: 128Mi }
+            limits: { memory: 512Mi }
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
