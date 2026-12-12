@@ -39,12 +39,19 @@ const (
 	maxLogBytes      = 4 << 20
 	maxEvents        = 100
 	sseKeepAlive     = 25 * time.Second
+
+	// Defaults for the Options timeouts.
+	defaultStreamWriteTimeout = 30 * time.Second
+	defaultEventsTimeout      = 10 * time.Second
+	defaultLogOpenTimeout     = 10 * time.Second
+	defaultLogFetchTimeout    = 30 * time.Second
 )
 
 // Options configures a Server.
 type Options struct {
 	Addr string
-	// Cache provides informers for change notifications. Optional (nil disables live updates).
+	// Cache provides informers for change notifications. Optional: nil disables live updates
+	// (/api/stream then returns 404).
 	Cache cache.Cache
 	// Client reads Nodes, Pods and ClusterViews, normally from the shared informer cache.
 	Client client.Reader
@@ -55,9 +62,21 @@ type Options struct {
 	Clientset kubernetes.Interface
 	// Static is the UI file system served at /.
 	Static fs.FS
-	// LiveUpdateInterval bounds how often SSE clients are told to refresh.
+	// LiveUpdateInterval bounds how often SSE clients are told to refresh. Default 1s.
 	LiveUpdateInterval time.Duration
-	Log                logr.Logger
+
+	// StreamWriteTimeout bounds each write to a long-lived response (SSE, followed logs). A
+	// client that stops reading is disconnected once a write has been blocked this long, which
+	// releases its goroutine and, for logs, its upstream connection. Default 30s.
+	StreamWriteTimeout time.Duration
+	// EventsTimeout bounds each live Events List against the API server. Default 10s.
+	EventsTimeout time.Duration
+	// LogOpenTimeout bounds opening a followed log stream. Default 10s.
+	LogOpenTimeout time.Duration
+	// LogFetchTimeout bounds a whole non-follow log request, including the copy. Default 30s.
+	LogFetchTimeout time.Duration
+
+	Log logr.Logger
 }
 
 // Server is a manager.Runnable that serves the API. It is not leader-elected: it runs on every
@@ -65,21 +84,40 @@ type Options struct {
 type Server struct {
 	opts   Options
 	reader *cluster.Reader
-	hub    *Hub
+	hub    *hub
+	// live reports whether change notifications reach the hub; /api/stream is 404 otherwise.
+	live bool
 }
 
-// New returns a Server.
+// New returns a Server, applying defaults to unset Options durations.
 func New(opts Options) *Server {
-	if opts.LiveUpdateInterval <= 0 {
-		opts.LiveUpdateInterval = time.Second
+	for _, d := range []struct {
+		v   *time.Duration
+		def time.Duration
+	}{
+		{&opts.LiveUpdateInterval, time.Second},
+		{&opts.StreamWriteTimeout, defaultStreamWriteTimeout},
+		{&opts.EventsTimeout, defaultEventsTimeout},
+		{&opts.LogOpenTimeout, defaultLogOpenTimeout},
+		{&opts.LogFetchTimeout, defaultLogFetchTimeout},
+	} {
+		if *d.v <= 0 {
+			*d.v = d.def
+		}
 	}
-	return &Server{opts: opts, reader: &cluster.Reader{Client: opts.Client}, hub: NewHub(opts.LiveUpdateInterval)}
+	return &Server{
+		opts:   opts,
+		reader: &cluster.Reader{Client: opts.Client},
+		hub:    newHub(opts.LiveUpdateInterval),
+		live:   opts.Cache != nil,
+	}
 }
 
 // NeedLeaderElection implements manager.LeaderElectionRunnable.
 func (s *Server) NeedLeaderElection() bool { return false }
 
-// Start implements manager.Runnable.
+// Start implements manager.Runnable. It returns an error if the address can't be listened on,
+// and nil after shutting down gracefully when ctx is cancelled.
 func (s *Server) Start(ctx context.Context) error {
 	if s.opts.Cache != nil {
 		if !s.opts.Cache.WaitForCacheSync(ctx) {
@@ -102,16 +140,20 @@ func (s *Server) Start(ctx context.Context) error {
 	}
 
 	srv := &http.Server{
-		Addr:              s.opts.Addr,
 		Handler:           s.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
-		// WriteTimeout must stay unset: SSE and followed logs are unbounded responses.
+		// WriteTimeout must stay unset: SSE and followed logs are unbounded responses. They are
+		// protected per write instead (see streamWriter).
 		BaseContext: func(net.Listener) context.Context { return ctx },
+	}
+	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", s.opts.Addr)
+	if err != nil {
+		return fmt.Errorf("listening on %s: %w", s.opts.Addr, err)
 	}
 	errCh := make(chan error, 1)
 	go func() {
-		s.opts.Log.Info("serving HTTP API and UI", "addr", s.opts.Addr)
-		errCh <- srv.ListenAndServe()
+		s.opts.Log.Info("serving HTTP API and UI", "addr", ln.Addr().String())
+		errCh <- srv.Serve(ln)
 	}()
 	select {
 	case err := <-errCh:
@@ -119,7 +161,10 @@ func (s *Server) Start(ctx context.Context) error {
 	case <-ctx.Done():
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		return srv.Shutdown(shutdownCtx)
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			return fmt.Errorf("shutting down http server: %w", err)
+		}
+		return nil
 	}
 }
 
@@ -182,7 +227,7 @@ func (s *Server) handleCluster(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleNode(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	if !validName(w, name) {
+	if !validObjectName(w, "node", name) {
 		return
 	}
 	f, ok := s.filter(w, r)
@@ -197,8 +242,8 @@ func (s *Server) handleNode(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, detail)
 }
 
-// Event is the API representation of a Kubernetes Event.
-type Event struct {
+// event is the API representation of a Kubernetes Event.
+type event struct {
 	Type      string    `json:"type"`
 	Reason    string    `json:"reason"`
 	Message   string    `json:"message"`
@@ -210,7 +255,7 @@ type Event struct {
 
 func (s *Server) handleNodeEvents(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	if !validName(w, name) {
+	if !validObjectName(w, "node", name) {
 		return
 	}
 	// Node events are recorded in various namespaces (usually "default"), so list cluster-wide.
@@ -219,19 +264,23 @@ func (s *Server) handleNodeEvents(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handlePodEvents(w http.ResponseWriter, r *http.Request) {
 	ns, name := r.PathValue("namespace"), r.PathValue("name")
-	if !validName(w, ns) || !validName(w, name) {
+	if !validNamespace(w, ns) || !validObjectName(w, "pod", name) {
 		return
 	}
 	s.writeEvents(w, r, client.InNamespace(ns), client.MatchingFields{"involvedObject.kind": "Pod", "involvedObject.name": name})
 }
 
+// writeEvents lists matching Events from the API server (bounded by EventsTimeout) and writes
+// the newest maxEvents of them. Events can't be sorted server-side, so all matches are listed.
 func (s *Server) writeEvents(w http.ResponseWriter, r *http.Request, opts ...client.ListOption) {
+	ctx, cancel := context.WithTimeout(r.Context(), s.opts.EventsTimeout)
+	defer cancel()
 	var list corev1.EventList
-	if err := s.opts.APIReader.List(r.Context(), &list, opts...); err != nil {
+	if err := s.opts.APIReader.List(ctx, &list, opts...); err != nil {
 		s.writeErr(w, r, err)
 		return
 	}
-	out := make([]Event, 0, len(list.Items))
+	out := make([]event, 0, len(list.Items))
 	for _, e := range list.Items {
 		out = append(out, convertEvent(&e))
 	}
@@ -242,8 +291,8 @@ func (s *Server) writeEvents(w http.ResponseWriter, r *http.Request, opts ...cli
 	writeJSON(w, http.StatusOK, out)
 }
 
-func convertEvent(e *corev1.Event) Event {
-	out := Event{Type: e.Type, Reason: e.Reason, Message: e.Message, Count: max(e.Count, 1)}
+func convertEvent(e *corev1.Event) event {
+	out := event{Type: e.Type, Reason: e.Reason, Message: e.Message, Count: max(e.Count, 1)}
 	switch {
 	case e.Source.Component != "":
 		out.Source = e.Source.Component
@@ -281,10 +330,17 @@ func (s *Server) handlePodLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ns, name := r.PathValue("namespace"), r.PathValue("name")
-	if !validName(w, ns) || !validName(w, name) {
+	if !validNamespace(w, ns) || !validObjectName(w, "pod", name) {
 		return
 	}
 	q := r.URL.Query()
+	container := q.Get("container")
+	if container != "" {
+		if errs := validation.IsDNS1123Label(container); len(errs) > 0 {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid container name %q", container))
+			return
+		}
+	}
 	tail := int64(defaultTailLines)
 	if v := q.Get("tailLines"); v != "" {
 		n, err := strconv.ParseInt(v, 10, 64)
@@ -296,18 +352,44 @@ func (s *Server) handlePodLogs(w http.ResponseWriter, r *http.Request) {
 	}
 	follow := q.Get("follow") == "true"
 	opts := &corev1.PodLogOptions{
-		Container:  q.Get("container"),
+		Container:  container,
 		TailLines:  &tail,
 		Previous:   q.Get("previous") == "true",
 		Follow:     follow,
 		Timestamps: q.Get("timestamps") == "true",
 	}
+	logs := s.opts.Clientset.CoreV1().Pods(ns)
+
 	if !follow {
+		// Bounded as a whole: opening the stream and copying at most maxLogBytes.
 		limit := int64(maxLogBytes)
 		opts.LimitBytes = &limit
+		ctx, cancel := context.WithTimeout(r.Context(), s.opts.LogFetchTimeout)
+		defer cancel()
+		stream, err := logs.GetLogs(name, opts).Stream(ctx)
+		s.copyLogs(w, r, ns+"/"+name, stream, err)
+		return
 	}
 
-	stream, err := s.opts.Clientset.CoreV1().Pods(ns).GetLogs(name, opts).Stream(r.Context())
+	// A followed stream lives as long as the client reads it, so only opening it is bounded:
+	// ctx is cancelled if the stream isn't open within LogOpenTimeout. ctx also carries the
+	// open stream, so it must stay alive afterwards; the timer is stopped instead.
+	ctx, cancel := context.WithCancelCause(r.Context())
+	defer cancel(nil)
+	openTimer := time.AfterFunc(s.opts.LogOpenTimeout, func() { cancel(errUpstreamTimeout) })
+	stream, err := logs.GetLogs(name, opts).Stream(ctx)
+	if !openTimer.Stop() {
+		// The timeout fired, possibly just after the stream opened; ctx is cancelled either way.
+		if err == nil {
+			_ = stream.Close()
+		}
+		err = fmt.Errorf("opening log stream: %w", context.Cause(ctx))
+	}
+	s.copyLogs(w, r, ns+"/"+name, stream, err)
+}
+
+// copyLogs writes an opened log stream, or the error from opening it, to the client.
+func (s *Server) copyLogs(w http.ResponseWriter, r *http.Request, pod string, stream io.ReadCloser, err error) {
 	if err != nil {
 		s.writeErr(w, r, err)
 		return
@@ -318,8 +400,8 @@ func (s *Server) handlePodLogs(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
-	if _, err := io.Copy(flushWriter{w}, stream); err != nil && r.Context().Err() == nil {
-		s.opts.Log.V(1).Info("log stream ended with error", "pod", ns+"/"+name, "err", err.Error())
+	if _, err := io.Copy(newStreamWriter(w, s.opts.StreamWriteTimeout), stream); err != nil && r.Context().Err() == nil {
+		s.opts.Log.V(1).Info("log stream ended with error", "pod", pod, "err", err.Error())
 	}
 }
 
@@ -333,23 +415,41 @@ func noCache(h http.Handler) http.Handler {
 	})
 }
 
-// flushWriter flushes after every write so followed logs reach the browser immediately.
-type flushWriter struct{ w http.ResponseWriter }
+// streamWriter writes to a long-lived response: each write must complete within timeout and is
+// flushed so the client sees it immediately. A write blocked longer than timeout (a client that
+// stopped reading) fails, which ends the handler. Where the response doesn't support write
+// deadlines or flushing (e.g. httptest.ResponseRecorder), that part is skipped.
+type streamWriter struct {
+	w       http.ResponseWriter
+	rc      *http.ResponseController
+	timeout time.Duration
+}
 
-func (f flushWriter) Write(p []byte) (int, error) {
-	n, err := f.w.Write(p)
-	if fl, ok := f.w.(http.Flusher); ok {
-		fl.Flush()
+func newStreamWriter(w http.ResponseWriter, timeout time.Duration) *streamWriter {
+	return &streamWriter{w: w, rc: http.NewResponseController(w), timeout: timeout}
+}
+
+func (sw *streamWriter) Write(p []byte) (int, error) {
+	if err := sw.rc.SetWriteDeadline(time.Now().Add(sw.timeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return 0, fmt.Errorf("setting write deadline: %w", err)
 	}
-	return n, err
+	n, err := sw.w.Write(p)
+	if err != nil {
+		return n, err
+	}
+	if err := sw.rc.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return n, fmt.Errorf("flushing: %w", err)
+	}
+	return n, nil
 }
 
 // handleStream is a Server-Sent Events stream. It emits a "change" event (coalesced, at most
-// once per LiveUpdateInterval) whenever a Node, Pod or ClusterView changes.
+// once per LiveUpdateInterval) whenever a Node, Pod or ClusterView changes, and a comment every
+// sseKeepAlive so proxies keep the connection open. It ends when the client goes away, the
+// server shuts down, or a write stays blocked for StreamWriteTimeout.
 func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
-	fl, ok := w.(http.Flusher)
-	if !ok {
-		writeJSONError(w, http.StatusInternalServerError, "streaming unsupported")
+	if !s.live {
+		writeJSONError(w, http.StatusNotFound, "live updates are disabled")
 		return
 	}
 	ch, cancel := s.hub.Subscribe()
@@ -359,8 +459,10 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
-	_, _ = io.WriteString(w, "retry: 3000\nevent: hello\ndata: {}\n\n")
-	fl.Flush()
+	sw := newStreamWriter(w, s.opts.StreamWriteTimeout)
+	if _, err := io.WriteString(sw, "retry: 3000\nevent: hello\ndata: {}\n\n"); err != nil {
+		return
+	}
 
 	keepAlive := time.NewTicker(sseKeepAlive)
 	defer keepAlive.Stop()
@@ -374,10 +476,9 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		case <-keepAlive.C:
 			msg = ": keep-alive\n\n"
 		}
-		if _, err := io.WriteString(w, msg); err != nil {
+		if _, err := io.WriteString(sw, msg); err != nil {
 			return
 		}
-		fl.Flush()
 	}
 }
 
@@ -389,7 +490,7 @@ func (s *Server) filter(w http.ResponseWriter, r *http.Request) (cluster.Filter,
 	if name == "" {
 		return cluster.Filter{}, true
 	}
-	if !validName(w, name) {
+	if !validObjectName(w, "ClusterView", name) {
 		return cluster.Filter{}, false
 	}
 	var cv cvv1.ClusterView
@@ -405,29 +506,61 @@ func (s *Server) filter(w http.ResponseWriter, r *http.Request) (cluster.Filter,
 	return f, true
 }
 
-func validName(w http.ResponseWriter, name string) bool {
-	if errs := validation.IsDNS1123Subdomain(name); len(errs) > 0 {
-		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid name %q", name))
+// validNamespace checks a namespace name (a DNS-1123 label) and writes a 400 if it's invalid.
+func validNamespace(w http.ResponseWriter, ns string) bool {
+	if errs := validation.IsDNS1123Label(ns); len(errs) > 0 {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid namespace %q", ns))
 		return false
 	}
 	return true
 }
 
-// writeErr maps Kubernetes API errors to their HTTP status codes and any other error to a
-// generic 500. It writes nothing if the request's context is already done (client gone or
-// request deadline passed), whatever err is.
+// validObjectName checks a node, pod or ClusterView name (a DNS-1123 subdomain) and writes a
+// 400 if it's invalid.
+func validObjectName(w http.ResponseWriter, kind, name string) bool {
+	if errs := validation.IsDNS1123Subdomain(name); len(errs) > 0 {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid %s name %q", kind, name))
+		return false
+	}
+	return true
+}
+
+// errUpstreamTimeout is the cause recorded when a call to the API server exceeds its timeout.
+var errUpstreamTimeout = errors.New("timed out waiting for the Kubernetes API server")
+
+// writeErr turns err into a JSON error response. It writes nothing if the request's context is
+// already done (client gone or request deadline passed), whatever err is.
+//
+//   - Timeouts waiting for the API server are 504.
+//   - API errors about the request itself (400, 404, 409, 410, 422, 429) keep their status and
+//     message.
+//   - 401, 403 and 5xx API errors keep their status but get a generic message; the details
+//     (which can name the operator's service account) are logged instead.
+//   - Anything else is a 500 with a generic message, and is logged.
 func (s *Server) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 	if r.Context().Err() != nil {
+		return
+	}
+	if errors.Is(err, errUpstreamTimeout) || errors.Is(err, context.DeadlineExceeded) {
+		s.opts.Log.Info("timed out waiting for the API server", "path", r.URL.Path, "err", err.Error())
+		writeJSONError(w, http.StatusGatewayTimeout, errUpstreamTimeout.Error())
 		return
 	}
 	var status apierrors.APIStatus
 	if errors.As(err, &status) {
 		code := int(status.Status().Code)
-		if code >= 400 && code < 600 {
-			if code >= 500 {
-				s.opts.Log.Error(err, "upstream API error", "path", r.URL.Path)
-			}
+		switch {
+		case code == http.StatusBadRequest, code == http.StatusNotFound, code == http.StatusConflict,
+			code == http.StatusGone, code == http.StatusUnprocessableEntity, code == http.StatusTooManyRequests:
 			writeJSONError(w, code, status.Status().Message)
+			return
+		case code == http.StatusUnauthorized, code == http.StatusForbidden:
+			s.opts.Log.Error(err, "the API server denied the operator", "path", r.URL.Path)
+			writeJSONError(w, code, "the operator is not allowed to read this; see the operator logs")
+			return
+		case code >= 500 && code < 600:
+			s.opts.Log.Error(err, "upstream API error", "path", r.URL.Path)
+			writeJSONError(w, code, "the Kubernetes API server returned an error; see the operator logs")
 			return
 		}
 	}
@@ -439,6 +572,7 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(code)
+	// An encode error means the client went away mid-response; there is no one left to tell.
 	_ = json.NewEncoder(w).Encode(v)
 }
 

@@ -47,12 +47,12 @@ func (f Filter) MatchesNode(n *corev1.Node) bool {
 	return f.NodeSelector == nil || f.NodeSelector.Empty() || f.NodeSelector.Matches(labels.Set(n.Labels))
 }
 
-// AllPhases lists pod phases in display order.
-var AllPhases = []corev1.PodPhase{corev1.PodPending, corev1.PodRunning, corev1.PodSucceeded, corev1.PodFailed, corev1.PodUnknown}
+// allPhases lists pod phases in display order.
+var allPhases = []corev1.PodPhase{corev1.PodPending, corev1.PodRunning, corev1.PodSucceeded, corev1.PodFailed, corev1.PodUnknown}
 
 func newPhaseMap() map[string]int {
-	m := make(map[string]int, len(AllPhases))
-	for _, p := range AllPhases {
+	m := make(map[string]int, len(allPhases))
+	for _, p := range allPhases {
 		m[string(p)] = 0
 	}
 	return m

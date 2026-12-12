@@ -288,9 +288,12 @@ namespace and node filters.
 | `/api/version` | Operator version, commit, build date, Go version and platform |
 | `/api/stream` | Server-Sent Events. Sends `change` when nodes, pods or views change (at most once per second) |
 
-Errors are `{"error": "..."}`, and Kubernetes errors map to matching HTTP codes (e.g. 404 for
-an unknown node). Health probes are served on `:8081` (`/healthz`, `/readyz`) and Prometheus
-metrics on `:8082/metrics`.
+Errors are `{"error": "..."}` with a matching HTTP status: 400 for invalid names or parameters,
+Kubernetes' own message for errors about the request (e.g. 404 for an unknown node), a generic
+message for 401/403/5xx from the API server (details go to the operator log, not the browser),
+and 504 when the API server doesn't answer in time. `/api/stream` is 404 when live updates are
+disabled. Health probes are served on `:8081` (`/healthz`, `/readyz`) and Prometheus metrics
+on `:8082/metrics`.
 
 ```sh
 curl -s localhost:8080/api/cluster | jq .summary
@@ -388,8 +391,11 @@ one ClusterRole.
   opens a node or pod, so they're fetched on demand with a field selector (`list` only, no
   `watch`).
 - Pod logs go through a client-go clientset (`pods/log` is a subresource stream the cached
-  client can't serve). They're streamed through with a byte cap, and `follow` flushes chunk by
-  chunk.
+  client can't serve). A non-follow request is capped at 4 MiB and 30s. A followed stream has
+  no overall limit, since it lasts as long as someone watches, but opening it must succeed
+  within 10s, it flushes chunk by chunk, and like the SSE stream it is dropped once a single
+  write has been blocked for 30s (a client that stopped reading). Event lists time out after
+  10s.
 
 **Least-privilege RBAC.** The ClusterRole is generated from `+kubebuilder:rbac` markers next to
 the code that needs each permission, and `hack/e2e.sh` asserts both what the service account

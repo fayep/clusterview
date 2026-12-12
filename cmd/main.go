@@ -116,7 +116,7 @@ func run() error {
 
 	static, err := fs.Sub(web.Static, "static")
 	if err != nil {
-		return err
+		return fmt.Errorf("loading embedded UI: %w", err)
 	}
 	srvOpts := server.Options{
 		Addr:               apiAddr,
@@ -139,7 +139,7 @@ func run() error {
 	}
 
 	if err := mgr.AddHealthzCheck("ping", healthz.Ping); err != nil {
-		return err
+		return fmt.Errorf("adding healthz check: %w", err)
 	}
 	// /readyz fails until the informer cache has synced.
 	if err := mgr.AddReadyzCheck("cache-sync", func(req *http.Request) error {
@@ -150,7 +150,7 @@ func run() error {
 		}
 		return nil
 	}); err != nil {
-		return err
+		return fmt.Errorf("adding readyz check: %w", err)
 	}
 
 	log.Info("starting manager", "version", vi.Version, "commit", vi.Commit, "api", apiAddr, "leaderElection", leaderElect)

@@ -52,14 +52,14 @@ func run() error {
 
 	user, err := env.AddUser(envtest.User{Name: "dev", Groups: []string{"system:masters"}}, nil)
 	if err != nil {
-		return err
+		return fmt.Errorf("adding envtest user: %w", err)
 	}
 	kc, err := user.KubeConfig()
 	if err != nil {
-		return err
+		return fmt.Errorf("building kubeconfig: %w", err)
 	}
 	if err := os.WriteFile(kubeconfig, kc, 0o600); err != nil {
-		return err
+		return fmt.Errorf("writing kubeconfig: %w", err)
 	}
 
 	scheme := runtime.NewScheme()
@@ -67,11 +67,11 @@ func run() error {
 	_ = cvv1.AddToScheme(scheme)
 	c, err := client.New(cfg, client.Options{Scheme: scheme})
 	if err != nil {
-		return err
+		return fmt.Errorf("creating client: %w", err)
 	}
 	s := &seeder{c: c}
 	if err := s.seed(ctx); err != nil {
-		return err
+		return fmt.Errorf("seeding fake cluster: %w", err)
 	}
 	fmt.Printf("devcluster ready; kubeconfig written to %s\n", kubeconfig)
 
@@ -122,13 +122,13 @@ var workloads = []struct {
 func (s *seeder) seed(ctx context.Context) error {
 	for _, ns := range []string{"shop", "batch", "clusterview-system"} {
 		if err := s.c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}); err != nil {
-			return err
+			return fmt.Errorf("creating namespace %s: %w", ns, err)
 		}
 	}
 	for _, ns := range []string{"default", "kube-system", "shop", "batch", "clusterview-system"} {
 		sa := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "default"}}
 		if err := s.c.Create(ctx, sa); client.IgnoreAlreadyExists(err) != nil {
-			return err
+			return fmt.Errorf("creating service account %s/default: %w", ns, err)
 		}
 	}
 	for i, ns := range nodeSpecs {
@@ -139,7 +139,7 @@ func (s *seeder) seed(ctx context.Context) error {
 			n.Spec.Taints = []corev1.Taint{{Key: "node-role.kubernetes.io/control-plane", Effect: corev1.TaintEffectNoSchedule}}
 		}
 		if err := s.c.Create(ctx, n); err != nil {
-			return err
+			return fmt.Errorf("creating node %s: %w", n.Name, err)
 		}
 		rl := corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(ns.cpu), corev1.ResourceMemory: resource.MustParse(ns.mem), corev1.ResourcePods: resource.MustParse("110")}
 		alloc := rl.DeepCopy()
@@ -151,7 +151,7 @@ func (s *seeder) seed(ctx context.Context) error {
 			Conditions: nodeConditions(true),
 		}
 		if err := s.c.Status().Update(ctx, n); err != nil {
-			return err
+			return fmt.Errorf("setting status of node %s: %w", n.Name, err)
 		}
 	}
 
@@ -171,11 +171,11 @@ func (s *seeder) seed(ctx context.Context) error {
 				}}},
 			}
 			if err := s.c.Create(ctx, p); err != nil {
-				return err
+				return fmt.Errorf("creating pod %s/%s: %w", p.Namespace, p.Name, err)
 			}
 			p.Status = podStatus(w.name, corev1.PodRunning, 0)
 			if err := s.c.Status().Update(ctx, p); err != nil {
-				return err
+				return fmt.Errorf("setting status of pod %s/%s: %w", p.Namespace, p.Name, err)
 			}
 			s.pods = append(s.pods, p)
 		}
@@ -186,7 +186,7 @@ func (s *seeder) seed(ctx context.Context) error {
 		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "inference", Image: "registry.example.com/inference:2.1"}}},
 	}
 	if err := s.c.Create(ctx, pending); err != nil {
-		return err
+		return fmt.Errorf("creating pod %s/%s: %w", pending.Namespace, pending.Name, err)
 	}
 
 	for _, cv := range []*cvv1.ClusterView{
@@ -195,7 +195,7 @@ func (s *seeder) seed(ctx context.Context) error {
 		{ObjectMeta: metav1.ObjectMeta{Name: "pool-a"}, Spec: cvv1.ClusterViewSpec{NodeSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"pool": "a"}}}},
 	} {
 		if err := s.c.Create(ctx, cv); err != nil {
-			return err
+			return fmt.Errorf("creating ClusterView %s: %w", cv.Name, err)
 		}
 	}
 	return nil
