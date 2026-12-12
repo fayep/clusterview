@@ -1,0 +1,232 @@
+{
+  "apiVersion": "v1",
+  "kind": "Pod",
+  "metadata": {
+    "name": "checkout-7d9f8c6b5d-x2k4p",
+    "generateName": "checkout-7d9f8c6b5d-",
+    "namespace": "shop",
+    "uid": "6f1c2d4e-8a3b-4c5d-9e0f-1a2b3c4d5e6f",
+    "resourceVersion": "48213377",
+    "creationTimestamp": "2026-12-10T08:14:22Z",
+    "labels": {
+      "app.kubernetes.io/name": "checkout",
+      "app.kubernetes.io/instance": "checkout-prod",
+      "app.kubernetes.io/version": "4.12.3",
+      "app.kubernetes.io/component": "api",
+      "app.kubernetes.io/part-of": "shop",
+      "pod-template-hash": "7d9f8c6b5d",
+      "security.istio.io/tlsMode": "istio",
+      "team": "payments"
+    },
+    "annotations": {
+      "kubectl.kubernetes.io/restartedAt": "2026-12-10T08:13:57Z",
+      "prometheus.io/scrape": "true",
+      "prometheus.io/port": "9090",
+      "prometheus.io/path": "/metrics",
+      "checksum/config": "5f0c8a2b7e9d1c3f4a6b8d0e2f4a6c8e0b2d4f6a8c0e2b4d6f8a0c2e4b6d8f0a",
+      "checksum/secret": "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+      "cluster-autoscaler.kubernetes.io/safe-to-evict": "true",
+      "kubernetes.io/limit-ranger": "LimitRanger plugin set: memory limit for init container migrate"
+    },
+    "ownerReferences": [
+      {
+        "apiVersion": "apps/v1",
+        "kind": "ReplicaSet",
+        "name": "checkout-7d9f8c6b5d",
+        "uid": "0a9b8c7d-6e5f-4a3b-2c1d-0e9f8a7b6c5d",
+        "controller": true,
+        "blockOwnerDeletion": true
+      }
+    ],
+    "managedFields": [
+      {
+        "manager": "kube-controller-manager",
+        "operation": "Update",
+        "apiVersion": "v1",
+        "time": "2026-12-10T08:14:22Z",
+        "fieldsType": "FieldsV1",
+        "fieldsV1": {"f:metadata":{"f:annotations":{".":{},"f:checksum/config":{},"f:checksum/secret":{},"f:cluster-autoscaler.kubernetes.io/safe-to-evict":{},"f:kubectl.kubernetes.io/restartedAt":{},"f:prometheus.io/path":{},"f:prometheus.io/port":{},"f:prometheus.io/scrape":{}},"f:generateName":{},"f:labels":{".":{},"f:app.kubernetes.io/component":{},"f:app.kubernetes.io/instance":{},"f:app.kubernetes.io/name":{},"f:app.kubernetes.io/part-of":{},"f:app.kubernetes.io/version":{},"f:pod-template-hash":{},"f:security.istio.io/tlsMode":{},"f:team":{}},"f:ownerReferences":{".":{},"k:{\"uid\":\"0a9b8c7d-6e5f-4a3b-2c1d-0e9f8a7b6c5d\"}":{}}},"f:spec":{"f:affinity":{".":{},"f:podAntiAffinity":{".":{},"f:preferredDuringSchedulingIgnoredDuringExecution":{}}},"f:containers":{"k:{\"name\":\"app\"}":{".":{},"f:env":{".":{},"k:{\"name\":\"DATABASE_URL\"}":{".":{},"f:name":{},"f:valueFrom":{".":{},"f:secretKeyRef":{}}},"k:{\"name\":\"LOG_LEVEL\"}":{".":{},"f:name":{},"f:value":{}},"k:{\"name\":\"POD_NAME\"}":{".":{},"f:name":{},"f:valueFrom":{".":{},"f:fieldRef":{}}}},"f:image":{},"f:imagePullPolicy":{},"f:livenessProbe":{".":{},"f:failureThreshold":{},"f:httpGet":{".":{},"f:path":{},"f:port":{},"f:scheme":{}},"f:periodSeconds":{}},"f:name":{},"f:ports":{".":{},"k:{\"containerPort\":8080,\"protocol\":\"TCP\"}":{".":{},"f:containerPort":{},"f:name":{},"f:protocol":{}}},"f:readinessProbe":{".":{},"f:httpGet":{".":{},"f:path":{},"f:port":{}}},"f:resources":{".":{},"f:limits":{".":{},"f:memory":{}},"f:requests":{".":{},"f:cpu":{},"f:memory":{}}},"f:securityContext":{".":{},"f:allowPrivilegeEscalation":{},"f:readOnlyRootFilesystem":{},"f:runAsNonRoot":{}},"f:volumeMounts":{".":{},"k:{\"mountPath\":\"/etc/checkout\"}":{".":{},"f:mountPath":{},"f:name":{}},"k:{\"mountPath\":\"/tmp\"}":{".":{},"f:mountPath":{},"f:name":{}}}}},"f:dnsPolicy":{},"f:enableServiceLinks":{},"f:restartPolicy":{},"f:schedulerName":{},"f:securityContext":{},"f:serviceAccount":{},"f:serviceAccountName":{},"f:terminationGracePeriodSeconds":{},"f:volumes":{".":{},"k:{\"name\":\"config\"}":{".":{},"f:configMap":{".":{},"f:defaultMode":{},"f:name":{}},"f:name":{}},"k:{\"name\":\"tmp\"}":{".":{},"f:emptyDir":{},"f:name":{}}}}}
+      },
+      {
+        "manager": "kubelet",
+        "operation": "Update",
+        "apiVersion": "v1",
+        "time": "2026-12-10T08:14:41Z",
+        "fieldsType": "FieldsV1",
+        "fieldsV1": {"f:status":{"f:conditions":{"k:{\"type\":\"ContainersReady\"}":{".":{},"f:lastProbeTime":{},"f:lastTransitionTime":{},"f:status":{},"f:type":{}},"k:{\"type\":\"Initialized\"}":{".":{},"f:lastProbeTime":{},"f:lastTransitionTime":{},"f:status":{},"f:type":{}},"k:{\"type\":\"PodReadyToStartContainers\"}":{".":{},"f:lastProbeTime":{},"f:lastTransitionTime":{},"f:status":{},"f:type":{}},"k:{\"type\":\"Ready\"}":{".":{},"f:lastProbeTime":{},"f:lastTransitionTime":{},"f:status":{},"f:type":{}}},"f:containerStatuses":{},"f:hostIP":{},"f:hostIPs":{},"f:initContainerStatuses":{},"f:phase":{},"f:podIP":{},"f:podIPs":{".":{},"k:{\"ip\":\"10.244.3.17\"}":{".":{},"f:ip":{}}},"f:startTime":{}}},
+        "subresource": "status"
+      }
+    ]
+  },
+  "spec": {
+    "volumes": [
+      {"name": "config", "configMap": {"name": "checkout-config", "defaultMode": 420}},
+      {"name": "secrets", "secret": {"secretName": "checkout-secrets", "defaultMode": 420}},
+      {"name": "tmp", "emptyDir": {}},
+      {"name": "istio-envoy", "emptyDir": {"medium": "Memory"}},
+      {
+        "name": "kube-api-access-7xk2p",
+        "projected": {
+          "sources": [
+            {"serviceAccountToken": {"expirationSeconds": 3607, "path": "token"}},
+            {"configMap": {"name": "kube-root-ca.crt", "items": [{"key": "ca.crt", "path": "ca.crt"}]}},
+            {"downwardAPI": {"items": [{"path": "namespace", "fieldRef": {"apiVersion": "v1", "fieldPath": "metadata.namespace"}}]}}
+          ],
+          "defaultMode": 420
+        }
+      }
+    ],
+    "initContainers": [
+      {
+        "name": "migrate",
+        "image": "registry.example.com/shop/checkout:4.12.3",
+        "command": ["/app/checkout", "migrate", "--wait-for-db=60s"],
+        "env": [
+          {"name": "DATABASE_URL", "valueFrom": {"secretKeyRef": {"name": "checkout-secrets", "key": "database-url"}}}
+        ],
+        "resources": {"limits": {"memory": "256Mi"}, "requests": {"cpu": "100m", "memory": "128Mi"}},
+        "volumeMounts": [{"name": "kube-api-access-7xk2p", "readOnly": true, "mountPath": "/var/run/secrets/kubernetes.io/serviceaccount"}],
+        "terminationMessagePath": "/dev/termination-log",
+        "terminationMessagePolicy": "File",
+        "imagePullPolicy": "IfNotPresent"
+      }
+    ],
+    "containers": [
+      {
+        "name": "app",
+        "image": "registry.example.com/shop/checkout:4.12.3",
+        "args": ["serve", "--listen=:8080", "--metrics=:9090"],
+        "ports": [
+          {"name": "http", "containerPort": 8080, "protocol": "TCP"},
+          {"name": "metrics", "containerPort": 9090, "protocol": "TCP"}
+        ],
+        "envFrom": [{"configMapRef": {"name": "checkout-env"}}],
+        "env": [
+          {"name": "LOG_LEVEL", "value": "info"},
+          {"name": "LOG_FORMAT", "value": "json"},
+          {"name": "PAYMENTS_URL", "value": "http://payments.shop.svc.cluster.local:8080"},
+          {"name": "INVENTORY_URL", "value": "http://inventory.shop.svc.cluster.local:8080"},
+          {"name": "OTEL_EXPORTER_OTLP_ENDPOINT", "value": "http://otel-collector.observability:4317"},
+          {"name": "OTEL_SERVICE_NAME", "value": "checkout"},
+          {"name": "FEATURE_FLAGS", "value": "new-cart,express-checkout,fraud-v2"},
+          {"name": "DATABASE_URL", "valueFrom": {"secretKeyRef": {"name": "checkout-secrets", "key": "database-url"}}},
+          {"name": "REDIS_PASSWORD", "valueFrom": {"secretKeyRef": {"name": "checkout-secrets", "key": "redis-password"}}},
+          {"name": "POD_NAME", "valueFrom": {"fieldRef": {"apiVersion": "v1", "fieldPath": "metadata.name"}}},
+          {"name": "POD_NAMESPACE", "valueFrom": {"fieldRef": {"apiVersion": "v1", "fieldPath": "metadata.namespace"}}},
+          {"name": "GOMEMLIMIT", "valueFrom": {"resourceFieldRef": {"containerName": "app", "resource": "limits.memory", "divisor": "1"}}}
+        ],
+        "resources": {"limits": {"memory": "1Gi"}, "requests": {"cpu": "500m", "memory": "512Mi"}},
+        "volumeMounts": [
+          {"name": "config", "readOnly": true, "mountPath": "/etc/checkout"},
+          {"name": "secrets", "readOnly": true, "mountPath": "/etc/checkout/secrets"},
+          {"name": "tmp", "mountPath": "/tmp"},
+          {"name": "kube-api-access-7xk2p", "readOnly": true, "mountPath": "/var/run/secrets/kubernetes.io/serviceaccount"}
+        ],
+        "livenessProbe": {"httpGet": {"path": "/healthz", "port": "http", "scheme": "HTTP"}, "initialDelaySeconds": 10, "timeoutSeconds": 2, "periodSeconds": 10, "successThreshold": 1, "failureThreshold": 3},
+        "readinessProbe": {"httpGet": {"path": "/readyz", "port": "http", "scheme": "HTTP"}, "timeoutSeconds": 2, "periodSeconds": 5, "successThreshold": 1, "failureThreshold": 3},
+        "startupProbe": {"httpGet": {"path": "/healthz", "port": "http", "scheme": "HTTP"}, "timeoutSeconds": 1, "periodSeconds": 2, "successThreshold": 1, "failureThreshold": 30},
+        "lifecycle": {"preStop": {"exec": {"command": ["/bin/sleep", "5"]}}},
+        "terminationMessagePath": "/dev/termination-log",
+        "terminationMessagePolicy": "File",
+        "imagePullPolicy": "IfNotPresent",
+        "securityContext": {"capabilities": {"drop": ["ALL"]}, "runAsNonRoot": true, "readOnlyRootFilesystem": true, "allowPrivilegeEscalation": false, "seccompProfile": {"type": "RuntimeDefault"}}
+      },
+      {
+        "name": "log-shipper",
+        "image": "registry.example.com/platform/fluent-bit:3.2.4",
+        "args": ["--config=/fluent-bit/etc/fluent-bit.yaml"],
+        "env": [
+          {"name": "NODE_NAME", "valueFrom": {"fieldRef": {"apiVersion": "v1", "fieldPath": "spec.nodeName"}}},
+          {"name": "POD_NAME", "valueFrom": {"fieldRef": {"apiVersion": "v1", "fieldPath": "metadata.name"}}}
+        ],
+        "resources": {"limits": {"memory": "128Mi"}, "requests": {"cpu": "20m", "memory": "48Mi"}},
+        "volumeMounts": [
+          {"name": "tmp", "readOnly": true, "mountPath": "/var/log/app"},
+          {"name": "kube-api-access-7xk2p", "readOnly": true, "mountPath": "/var/run/secrets/kubernetes.io/serviceaccount"}
+        ],
+        "terminationMessagePath": "/dev/termination-log",
+        "terminationMessagePolicy": "File",
+        "imagePullPolicy": "IfNotPresent",
+        "securityContext": {"capabilities": {"drop": ["ALL"]}, "runAsNonRoot": true, "readOnlyRootFilesystem": true, "allowPrivilegeEscalation": false}
+      }
+    ],
+    "restartPolicy": "Always",
+    "terminationGracePeriodSeconds": 30,
+    "dnsPolicy": "ClusterFirst",
+    "serviceAccountName": "checkout",
+    "serviceAccount": "checkout",
+    "nodeName": "pool-general-7f3k2",
+    "securityContext": {"runAsUser": 10001, "runAsGroup": 10001, "fsGroup": 10001},
+    "affinity": {
+      "podAntiAffinity": {
+        "preferredDuringSchedulingIgnoredDuringExecution": [
+          {"weight": 100, "podAffinityTerm": {"labelSelector": {"matchLabels": {"app.kubernetes.io/name": "checkout"}}, "topologyKey": "kubernetes.io/hostname"}}
+        ]
+      }
+    },
+    "schedulerName": "default-scheduler",
+    "tolerations": [
+      {"key": "node.kubernetes.io/not-ready", "operator": "Exists", "effect": "NoExecute", "tolerationSeconds": 300},
+      {"key": "node.kubernetes.io/unreachable", "operator": "Exists", "effect": "NoExecute", "tolerationSeconds": 300}
+    ],
+    "topologySpreadConstraints": [
+      {"maxSkew": 1, "topologyKey": "topology.kubernetes.io/zone", "whenUnsatisfiable": "ScheduleAnyway", "labelSelector": {"matchLabels": {"app.kubernetes.io/name": "checkout"}}}
+    ],
+    "priority": 0,
+    "enableServiceLinks": true,
+    "preemptionPolicy": "PreemptLowerPriority"
+  },
+  "status": {
+    "phase": "Running",
+    "conditions": [
+      {"type": "PodReadyToStartContainers", "status": "True", "lastProbeTime": null, "lastTransitionTime": "2026-12-10T08:14:24Z"},
+      {"type": "Initialized", "status": "True", "lastProbeTime": null, "lastTransitionTime": "2026-12-10T08:14:31Z"},
+      {"type": "Ready", "status": "True", "lastProbeTime": null, "lastTransitionTime": "2026-12-10T08:14:41Z"},
+      {"type": "ContainersReady", "status": "True", "lastProbeTime": null, "lastTransitionTime": "2026-12-10T08:14:41Z"},
+      {"type": "PodScheduled", "status": "True", "lastProbeTime": null, "lastTransitionTime": "2026-12-10T08:14:22Z"}
+    ],
+    "hostIP": "10.116.0.5",
+    "hostIPs": [{"ip": "10.116.0.5"}],
+    "podIP": "10.244.3.17",
+    "podIPs": [{"ip": "10.244.3.17"}],
+    "startTime": "2026-12-10T08:14:22Z",
+    "initContainerStatuses": [
+      {
+        "name": "migrate",
+        "state": {"terminated": {"exitCode": 0, "reason": "Completed", "startedAt": "2026-12-10T08:14:25Z", "finishedAt": "2026-12-10T08:14:30Z", "containerID": "containerd://9b1e3f5a7c9e1b3d5f7a9c1e3b5d7f9a1c3e5b7d9f1a3c5e7b9d1f3a5c7e9b1d"}},
+        "lastState": {},
+        "ready": true,
+        "restartCount": 0,
+        "image": "registry.example.com/shop/checkout:4.12.3",
+        "imageID": "registry.example.com/shop/checkout@sha256:3c5e7a9b1d3f5a7c9e1b3d5f7a9c1e3b5d7f9a1c3e5b7d9f1a3c5e7b9d1f3a5c",
+        "containerID": "containerd://9b1e3f5a7c9e1b3d5f7a9c1e3b5d7f9a1c3e5b7d9f1a3c5e7b9d1f3a5c7e9b1d",
+        "started": false
+      }
+    ],
+    "containerStatuses": [
+      {
+        "name": "app",
+        "state": {"running": {"startedAt": "2026-12-10T08:14:32Z"}},
+        "lastState": {"terminated": {"exitCode": 137, "reason": "OOMKilled", "startedAt": "2026-12-10T08:01:02Z", "finishedAt": "2026-12-10T08:13:55Z", "containerID": "containerd://1a3c5e7b9d1f3a5c7e9b1d3f5a7c9e1b3d5f7a9c1e3b5d7f9a1c3e5b7d9f1a3c"}},
+        "ready": true,
+        "restartCount": 1,
+        "image": "registry.example.com/shop/checkout:4.12.3",
+        "imageID": "registry.example.com/shop/checkout@sha256:3c5e7a9b1d3f5a7c9e1b3d5f7a9c1e3b5d7f9a1c3e5b7d9f1a3c5e7b9d1f3a5c",
+        "containerID": "containerd://5e7a9c1e3b5d7f9a1c3e5b7d9f1a3c5e7b9d1f3a5c7e9b1d3f5a7c9e1b3d5f7a",
+        "started": true
+      },
+      {
+        "name": "log-shipper",
+        "state": {"running": {"startedAt": "2026-12-10T08:14:32Z"}},
+        "lastState": {},
+        "ready": true,
+        "restartCount": 0,
+        "image": "registry.example.com/platform/fluent-bit:3.2.4",
+        "imageID": "registry.example.com/platform/fluent-bit@sha256:7a9c1e3b5d7f9a1c3e5b7d9f1a3c5e7b9d1f3a5c7e9b1d3f5a7c9e1b3d5f7a9c",
+        "containerID": "containerd://7f9a1c3e5b7d9f1a3c5e7b9d1f3a5c7e9b1d3f5a7c9e1b3d5f7a9c1e3b5d7f9a",
+        "started": true
+      }
+    ],
+    "qosClass": "Burstable"
+  }
+}

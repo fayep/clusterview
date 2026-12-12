@@ -19,6 +19,7 @@ import (
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -99,6 +100,12 @@ func run() error {
 		Cache: cache.Options{
 			// Cached objects have no managedFields; nothing reading from the cache may rely on them.
 			DefaultTransform: cache.TransformStripManagedFields(),
+			// Pods and Nodes are cached with only the fields ClusterView reads (see
+			// cluster.TrimPod / TrimNode); these replace the default transform for those types.
+			ByObject: map[client.Object]cache.ByObject{
+				&corev1.Pod{}:  {Transform: cluster.TrimPod},
+				&corev1.Node{}: {Transform: cluster.TrimNode},
+			},
 		},
 	})
 	if err != nil {

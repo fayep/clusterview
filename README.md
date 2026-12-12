@@ -382,9 +382,19 @@ one ClusterRole.
 
 **Caching choices.**
 - Pods are cached cluster-wide, because a node's "requested" figure needs every pod on that
-  node regardless of a view's namespace filter. That's the dominant memory cost, roughly a few
-  KiB per pod, so on the order of 100 MiB at 30k pods. `TransformStripManagedFields` removes
-  the largest unused part of each object.
+  node regardless of a view's namespace filter. That makes the pod cache the dominant memory
+  cost, so Pods and Nodes are cached **trimmed to the fields ClusterView reads**
+  (`cluster.TrimPod` / `TrimNode`; a test proves every derived value is unchanged by the trim).
+  Measured with a realistic Deployment pod (two containers, an init container, env, volumes,
+  probes, annotations), a cached pod costs about 5.7 KB instead of 21.8 KB with only managed
+  fields stripped, and a node about 5.4 KB instead of 16.5 KB, mostly because the kubelet's
+  image list is dropped (benchmark: `go test ./internal/cluster -run '^$' -bench
+  CachedBytesPerObject`). The cost: any new Pod or Node field the code reads has to be added
+  to the trim, or it reads as empty.
+- Aggregation reads from the cache **without deep copies** (`client.UnsafeDisableDeepCopy`):
+  `Build` and the `Convert*` functions never modify their inputs, so each reconcile and API
+  request reads the cached objects directly instead of copying every pod first. The cost is a
+  contract every future reader of those objects must keep: never mutate them.
 - A field index on `spec.nodeName` makes "pods on this node" an indexed lookup instead of a
   full scan.
 - **Events are deliberately not cached.** They're high-volume and only needed when someone
@@ -583,10 +593,16 @@ BSD or MIT/ISC. The image ships all third-party license texts under `/licenses`.
 
 **Kubernetes limits.** The operator targets clusters within Kubernetes' own tested limits:
 5,000 nodes, 150,000 pods and 300,000 containers. Within those, aggregation is an in-memory
-pass over the informer cache. Memory is dominated by the pod cache (roughly a few KiB per pod
-with managed fields stripped), and the operator's 256 MiB memory limit should be raised for
-clusters beyond about 20,000 pods. It has been exercised on kind (3 nodes) and the `make dev`
-fake cluster, not at those limits.
+pass over the informer cache. It has been exercised on kind (3 nodes) and the `make dev` fake
+cluster, not at those limits.
+
+**Memory sizing.** Live memory is about **40 MiB + 6 KB per pod + 6 KB per node**: the 40 MiB
+baseline is the operator's resident memory on a small cluster, and the per-object costs are the
+measured sizes of trimmed cached objects (see [Caching choices](#design-decisions-and-tradeoffs)).
+The default `limits.memory: 512Mi` with `GOMEMLIMIT=460MiB` covers clusters up to about
+**50,000 pods** (about 330 MiB live, 290 MiB of it cached objects), leaving about a third of
+the limit as headroom for the garbage collector. For larger clusters raise the limit by about 10 MiB per 1,000 pods and keep
+`GOMEMLIMIT` at about 90% of it; e.g. the full 150,000-pod limit needs about 1.5 GiB.
 
 **Per-value caps.** Every individual resource value (a node's capacity or allocatable, or one
 container's request) is capped before aggregation, and anything larger is reported as the cap.
