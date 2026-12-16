@@ -37,6 +37,7 @@ func newTestServer(t testing.TB, objs ...client.Object) http.Handler {
 	}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).
 		WithIndex(&corev1.Pod{}, cluster.PodNodeNameIndex, cluster.IndexPodNodeName).
+		WithIndex(&corev1.Pod{}, cluster.PodDeploymentIndex, cluster.IndexPodDeployment).
 		WithIndex(&corev1.Event{}, "involvedObject.kind", func(o client.Object) []string { return []string{o.(*corev1.Event).InvolvedObject.Kind} }).
 		WithIndex(&corev1.Event{}, "involvedObject.name", func(o client.Object) []string { return []string{o.(*corev1.Event).InvolvedObject.Name} }).
 		Build()

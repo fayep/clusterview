@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -28,7 +29,8 @@ import (
 	"github.com/fayep/clusterview/internal/version"
 )
 
-// RBAC needed by the API on top of the controller's (nodes/pods list+watch come from there).
+// RBAC needed by the API on top of the controller's (nodes, pods and deployments list+watch come
+// from there).
 //
 // +kubebuilder:rbac:groups="",resources=pods/log,verbs=get
 // +kubebuilder:rbac:groups="",resources=events,verbs=list
@@ -53,7 +55,9 @@ type Options struct {
 	// Cache provides informers for change notifications. Optional: nil disables live updates
 	// (/api/stream then returns 404).
 	Cache cache.Cache
-	// Client reads Nodes, Pods and ClusterViews, normally from the shared informer cache.
+	// Client reads Nodes, Pods, Deployments and ClusterViews, normally from the shared informer
+	// cache. It must support the cluster.PodNodeNameIndex and cluster.PodDeploymentIndex field
+	// indexes on Pods.
 	Client client.Reader
 	// APIReader reads directly from the API server. Used for Events, which are not in the
 	// cache: every events request is a live List call.
@@ -116,14 +120,15 @@ func New(opts Options) *Server {
 // NeedLeaderElection implements manager.LeaderElectionRunnable.
 func (s *Server) NeedLeaderElection() bool { return false }
 
-// Start implements manager.Runnable. It returns an error if the address can't be listened on,
-// and nil after shutting down gracefully when ctx is cancelled.
+// Start implements manager.Runnable. With a Cache, it notifies the hub of every Node, Pod,
+// Deployment and ClusterView change until ctx is cancelled. It returns an error if the address
+// can't be listened on, and nil after shutting down gracefully when ctx is cancelled.
 func (s *Server) Start(ctx context.Context) error {
 	if s.opts.Cache != nil {
 		if !s.opts.Cache.WaitForCacheSync(ctx) {
 			return errors.New("cache did not sync")
 		}
-		for _, obj := range []client.Object{&corev1.Node{}, &corev1.Pod{}, &cvv1.ClusterView{}} {
+		for _, obj := range []client.Object{&corev1.Node{}, &corev1.Pod{}, &appsv1.Deployment{}, &cvv1.ClusterView{}} {
 			inf, err := s.opts.Cache.GetInformer(ctx, obj)
 			if err != nil {
 				return fmt.Errorf("getting informer for %T: %w", obj, err)
@@ -180,6 +185,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/nodes/{name}/events", s.handleNodeEvents)
 	mux.HandleFunc("GET /api/namespaces/{namespace}/pods/{name}/events", s.handlePodEvents)
 	mux.HandleFunc("GET /api/namespaces/{namespace}/pods/{name}/logs", s.handlePodLogs)
+	mux.HandleFunc("GET /api/deployments", s.handleDeployments)
+	mux.HandleFunc("GET /api/namespaces/{namespace}/deployments/{name}", s.handleDeployment)
+	mux.HandleFunc("GET /api/namespaces/{namespace}/deployments/{name}/events", s.handleDeploymentEvents)
 	mux.HandleFunc("GET /api/stream", s.handleStream)
 	mux.HandleFunc("GET /api/", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "not found")
@@ -242,6 +250,40 @@ func (s *Server) handleNode(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, detail)
 }
 
+// handleDeployments writes the deployments that pass the view's filter as a JSON array, which is
+// empty (never null) when there are none.
+func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request) {
+	f, ok := s.filter(w, r)
+	if !ok {
+		return
+	}
+	deps, err := s.reader.Deployments(r.Context(), f)
+	if err != nil {
+		s.writeErr(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, deps)
+}
+
+// handleDeployment writes a deployment and its pods. A deployment excluded by the view's filter
+// is a 404, like one that doesn't exist.
+func (s *Server) handleDeployment(w http.ResponseWriter, r *http.Request) {
+	ns, name := r.PathValue("namespace"), r.PathValue("name")
+	if !validNamespace(w, ns) || !validObjectName(w, "deployment", name) {
+		return
+	}
+	f, ok := s.filter(w, r)
+	if !ok {
+		return
+	}
+	detail, err := s.reader.DeploymentDetail(r.Context(), ns, name, f)
+	if err != nil {
+		s.writeErr(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, detail)
+}
+
 // event is the API representation of a Kubernetes Event.
 type event struct {
 	Type      string    `json:"type"`
@@ -268,6 +310,14 @@ func (s *Server) handlePodEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.writeEvents(w, r, client.InNamespace(ns), client.MatchingFields{"involvedObject.kind": "Pod", "involvedObject.name": name})
+}
+
+func (s *Server) handleDeploymentEvents(w http.ResponseWriter, r *http.Request) {
+	ns, name := r.PathValue("namespace"), r.PathValue("name")
+	if !validNamespace(w, ns) || !validObjectName(w, "deployment", name) {
+		return
+	}
+	s.writeEvents(w, r, client.InNamespace(ns), client.MatchingFields{"involvedObject.kind": "Deployment", "involvedObject.name": name})
 }
 
 // writeEvents lists matching Events from the API server (bounded by EventsTimeout) and writes
@@ -444,9 +494,9 @@ func (sw *streamWriter) Write(p []byte) (int, error) {
 }
 
 // handleStream is a Server-Sent Events stream. It emits a "change" event (coalesced, at most
-// once per LiveUpdateInterval) whenever a Node, Pod or ClusterView changes, and a comment every
-// sseKeepAlive so proxies keep the connection open. It ends when the client goes away, the
-// server shuts down, or a write stays blocked for StreamWriteTimeout.
+// once per LiveUpdateInterval) whenever a Node, Pod, Deployment or ClusterView changes, and a
+// comment every sseKeepAlive so proxies keep the connection open. It ends when the client goes
+// away, the server shuts down, or a write stays blocked for StreamWriteTimeout.
 func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	if !s.live {
 		writeJSONError(w, http.StatusNotFound, "live updates are disabled")
@@ -515,8 +565,8 @@ func validNamespace(w http.ResponseWriter, ns string) bool {
 	return true
 }
 
-// validObjectName checks a node, pod or ClusterView name (a DNS-1123 subdomain) and writes a
-// 400 if it's invalid.
+// validObjectName checks a node, pod, deployment or ClusterView name (a DNS-1123 subdomain) and
+// writes a 400 if it's invalid.
 func validObjectName(w http.ResponseWriter, kind, name string) bool {
 	if errs := validation.IsDNS1123Subdomain(name); len(errs) > 0 {
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid %s name %q", kind, name))

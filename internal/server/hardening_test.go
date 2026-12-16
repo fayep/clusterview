@@ -16,6 +16,7 @@ import (
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes"
@@ -171,13 +172,21 @@ func TestStartNotifiesAndShutsDownCleanly(t *testing.T) {
 	}
 	waitLine("event: hello")
 
-	// An informer event reaches subscribers through the hub.
-	inf, err := informers.FakeInformerFor(ctx, &corev1.Pod{})
-	if err != nil {
-		t.Fatal(err)
+	// An informer event of every watched type reaches subscribers through the hub. Each change
+	// line is consumed before the next event is sent, so one type can't stand in for another.
+	for _, obj := range []client.Object{
+		clustertest.Node("n", true, nil),
+		clustertest.Pod("default", "p", "n", corev1.PodRunning, 0),
+		clustertest.Deployment("default", "d", 1, 1, nil),
+		&cvv1.ClusterView{ObjectMeta: metav1.ObjectMeta{Name: "v"}},
+	} {
+		inf, err := informers.FakeInformerFor(ctx, obj)
+		if err != nil {
+			t.Fatal(err)
+		}
+		inf.Add(obj)
+		waitLine("event: change")
 	}
-	inf.Add(clustertest.Pod("default", "p", "n", corev1.PodRunning, 0))
-	waitLine("event: change")
 
 	// Cancelling the context ends the open stream and Start returns nil.
 	cancel()
