@@ -1,0 +1,107 @@
+{
+  "apiVersion": "apps/v1",
+  "kind": "Deployment",
+  "metadata": {
+    "name": "checkout",
+    "namespace": "shop",
+    "uid": "1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9",
+    "resourceVersion": "48213401",
+    "generation": 7,
+    "creationTimestamp": "2026-09-01T10:00:00Z",
+    "labels": {
+      "app.kubernetes.io/name": "checkout",
+      "app.kubernetes.io/instance": "checkout-prod",
+      "app.kubernetes.io/version": "4.12.3",
+      "app.kubernetes.io/component": "api",
+      "app.kubernetes.io/part-of": "shop",
+      "team": "payments"
+    },
+    "annotations": {
+      "deployment.kubernetes.io/revision": "7",
+      "kubectl.kubernetes.io/last-applied-configuration": "{\"apiVersion\":\"apps/v1\",\"kind\":\"Deployment\",\"metadata\":{\"annotations\":{},\"labels\":{\"app.kubernetes.io/name\":\"checkout\",\"team\":\"payments\"},\"name\":\"checkout\",\"namespace\":\"shop\"},\"spec\":{\"replicas\":3,\"selector\":{\"matchLabels\":{\"app.kubernetes.io/name\":\"checkout\"}},\"template\":{\"metadata\":{\"labels\":{\"app.kubernetes.io/name\":\"checkout\"}},\"spec\":{\"containers\":[{\"env\":[{\"name\":\"LOG_LEVEL\",\"value\":\"info\"},{\"name\":\"EXAMPLE_SETTING\",\"value\":\"fake-env-value-for-tests\"}],\"image\":\"registry.example.com/shop/checkout:4.12.3\",\"name\":\"checkout\"},{\"image\":\"registry.example.com/mesh/proxy:1.30.1\",\"name\":\"proxy\"}]}}}}\n"
+    },
+    "managedFields": [
+      {
+        "manager": "kubectl-client-side-apply",
+        "operation": "Update",
+        "apiVersion": "apps/v1",
+        "time": "2026-12-10T08:13:57Z",
+        "fieldsType": "FieldsV1",
+        "fieldsV1": {"f:metadata": {"f:annotations": {".": {}, "f:kubectl.kubernetes.io/last-applied-configuration": {}}, "f:labels": {".": {}, "f:app.kubernetes.io/name": {}, "f:team": {}}}, "f:spec": {"f:progressDeadlineSeconds": {}, "f:replicas": {}, "f:revisionHistoryLimit": {}, "f:selector": {}, "f:strategy": {"f:rollingUpdate": {".": {}, "f:maxSurge": {}, "f:maxUnavailable": {}}, "f:type": {}}, "f:template": {"f:metadata": {"f:labels": {".": {}, "f:app.kubernetes.io/name": {}}}, "f:spec": {"f:containers": {"k:{\"name\":\"checkout\"}": {".": {}, "f:env": {".": {}, "k:{\"name\":\"EXAMPLE_SETTING\"}": {".": {}, "f:name": {}, "f:value": {}}}, "f:image": {}, "f:livenessProbe": {}, "f:readinessProbe": {}, "f:resources": {}, "f:volumeMounts": {}}}, "f:volumes": {}}}}}
+      },
+      {
+        "manager": "kube-controller-manager",
+        "operation": "Update",
+        "apiVersion": "apps/v1",
+        "time": "2026-12-10T08:14:40Z",
+        "fieldsType": "FieldsV1",
+        "subresource": "status",
+        "fieldsV1": {"f:metadata": {"f:annotations": {"f:deployment.kubernetes.io/revision": {}}}, "f:status": {"f:availableReplicas": {}, "f:conditions": {".": {}, "k:{\"type\":\"Available\"}": {".": {}, "f:lastTransitionTime": {}, "f:lastUpdateTime": {}, "f:message": {}, "f:reason": {}, "f:status": {}, "f:type": {}}, "k:{\"type\":\"Progressing\"}": {".": {}, "f:lastTransitionTime": {}, "f:lastUpdateTime": {}, "f:message": {}, "f:reason": {}, "f:status": {}, "f:type": {}}}, "f:observedGeneration": {}, "f:readyReplicas": {}, "f:replicas": {}, "f:updatedReplicas": {}}}
+      }
+    ]
+  },
+  "spec": {
+    "replicas": 3,
+    "revisionHistoryLimit": 10,
+    "progressDeadlineSeconds": 600,
+    "selector": {"matchLabels": {"app.kubernetes.io/name": "checkout"}},
+    "strategy": {"type": "RollingUpdate", "rollingUpdate": {"maxSurge": "25%", "maxUnavailable": "25%"}},
+    "template": {
+      "metadata": {
+        "labels": {"app.kubernetes.io/name": "checkout", "team": "payments"},
+        "annotations": {"kubectl.kubernetes.io/restartedAt": "2026-12-10T08:13:57Z", "prometheus.io/scrape": "true"}
+      },
+      "spec": {
+        "initContainers": [
+          {"name": "migrate", "image": "registry.example.com/shop/migrate:4.12.3", "env": [{"name": "EXAMPLE_INIT_SETTING", "value": "fake-env-value-for-tests"}]}
+        ],
+        "containers": [
+          {
+            "name": "checkout",
+            "image": "registry.example.com/shop/checkout:4.12.3",
+            "args": ["--listen=:8080"],
+            "ports": [{"name": "http", "containerPort": 8080, "protocol": "TCP"}],
+            "env": [
+              {"name": "LOG_LEVEL", "value": "info"},
+              {"name": "EXAMPLE_SETTING", "value": "fake-env-value-for-tests"},
+              {"name": "EXAMPLE_FROM_SECRET", "valueFrom": {"secretKeyRef": {"name": "checkout-example", "key": "example"}}}
+            ],
+            "resources": {"requests": {"cpu": "250m", "memory": "256Mi"}, "limits": {"memory": "512Mi"}},
+            "livenessProbe": {"httpGet": {"path": "/healthz", "port": "http", "scheme": "HTTP"}, "periodSeconds": 10, "timeoutSeconds": 1, "successThreshold": 1, "failureThreshold": 3},
+            "readinessProbe": {"httpGet": {"path": "/readyz", "port": "http", "scheme": "HTTP"}, "periodSeconds": 5, "timeoutSeconds": 1, "successThreshold": 1, "failureThreshold": 3},
+            "volumeMounts": [{"name": "config", "mountPath": "/etc/checkout", "readOnly": true}],
+            "imagePullPolicy": "IfNotPresent",
+            "terminationMessagePath": "/dev/termination-log",
+            "terminationMessagePolicy": "File"
+          },
+          {
+            "name": "proxy",
+            "image": "registry.example.com/mesh/proxy:1.30.1",
+            "resources": {"requests": {"cpu": "100m", "memory": "128Mi"}},
+            "imagePullPolicy": "IfNotPresent",
+            "terminationMessagePath": "/dev/termination-log",
+            "terminationMessagePolicy": "File"
+          }
+        ],
+        "volumes": [{"name": "config", "configMap": {"name": "checkout-config", "defaultMode": 420}}],
+        "restartPolicy": "Always",
+        "terminationGracePeriodSeconds": 30,
+        "dnsPolicy": "ClusterFirst",
+        "serviceAccountName": "checkout",
+        "securityContext": {"runAsNonRoot": true},
+        "schedulerName": "default-scheduler"
+      }
+    }
+  },
+  "status": {
+    "observedGeneration": 7,
+    "replicas": 3,
+    "updatedReplicas": 3,
+    "readyReplicas": 3,
+    "availableReplicas": 3,
+    "conditions": [
+      {"type": "Available", "status": "True", "reason": "MinimumReplicasAvailable", "message": "Deployment has minimum availability.", "lastUpdateTime": "2026-09-01T10:01:00Z", "lastTransitionTime": "2026-09-01T10:01:00Z"},
+      {"type": "Progressing", "status": "True", "reason": "NewReplicaSetAvailable", "message": "ReplicaSet \"checkout-7d9f8c6b5d\" has successfully progressed.", "lastUpdateTime": "2026-12-10T08:14:40Z", "lastTransitionTime": "2026-09-01T10:00:00Z"}
+    ]
+  }
+}

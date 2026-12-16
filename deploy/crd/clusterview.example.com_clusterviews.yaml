@@ -260,8 +260,9 @@ spec:
                     format: int32
                     type: integer
                   degraded:
-                    description: 'Degraded: fewer replicas are available than wanted,
-                      outside a rollout.'
+                    description: |-
+                      Degraded: fewer replicas are available than wanted, outside a rollout. Includes replicas
+                      starting after a scale-up.
                     format: int32
                     type: integer
                   paused:
@@ -270,7 +271,8 @@ spec:
                     format: int32
                     type: integer
                   progressing:
-                    description: 'Progressing: a rollout or scale-down is under way.'
+                    description: 'Progressing: a rollout, or scaling to zero, is under
+                      way.'
                     format: int32
                     type: integer
                   scaledToZero:
@@ -278,8 +280,8 @@ spec:
                     format: int32
                     type: integer
                   stalled:
-                    description: 'Stalled: the rollout failed to progress, e.g. it
-                      exceeded its progress deadline.'
+                    description: 'Stalled: the rollout failed, e.g. it exceeded its
+                      progress deadline.'
                     format: int32
                     type: integer
                 required:

@@ -32,6 +32,10 @@ var allDeploymentStatuses = []string{
 // become unavailable.
 const reasonNewReplicaSetAvailable = "NewReplicaSetAvailable"
 
+// reasonReplicaSetCreateError is the Progressing condition's reason when the new ReplicaSet
+// can't be created, e.g. because an admission webhook rejects it.
+const reasonReplicaSetCreateError = "ReplicaSetCreateError"
+
 // MatchesDeployment reports whether the deployment passes both the namespace filter and the
 // deployment selector. The node selector doesn't apply to deployments.
 func (f Filter) MatchesDeployment(d *appsv1.Deployment) bool {
@@ -41,23 +45,33 @@ func (f Filter) MatchesDeployment(d *appsv1.Deployment) bool {
 
 // DeploymentStatus summarizes a deployment's rollout and availability. The first match wins:
 //
+//   - Stalled: the new ReplicaSet can't be created. The deployment controller reports this
+//     without updating observedGeneration.
 //   - Progressing: the deployment controller hasn't observed the current spec yet.
-//   - Stalled: the Progressing condition is False (e.g. ProgressDeadlineExceeded).
-//   - ScaledToZero: zero replicas are wanted and none are left (Progressing while some are).
+//   - ScaledToZero: no replicas are wanted or counted (Progressing while some are counted).
 //   - Paused: the rollout is paused and enough replicas are available (Degraded if not).
+//   - Stalled: the Progressing condition is False (e.g. ProgressDeadlineExceeded).
+//   - Degraded: the rollout had completed, but replacement or additional pods can't be created
+//     (e.g. a quota).
 //   - Progressing: replicas are still being updated, or old ones removed.
 //   - Available: all wanted replicas are updated and available.
 //   - Progressing: the rollout's replicas exist but haven't all become available yet.
-//   - Degraded: the rollout had completed, but fewer replicas are available than wanted. This
-//     includes new replicas starting after a scale-up.
+//   - Degraded: fewer replicas are available than wanted, and the rollout had completed or the
+//     deployment has no Progressing condition (no progress deadline). This includes new
+//     replicas starting after a scale-up.
+//
+// Replica counts come from the deployment's status, which leaves out terminating pods.
 func DeploymentStatus(d *appsv1.Deployment) string {
 	want, st := desiredReplicas(d), &d.Status
 	progressing := deploymentCondition(d, appsv1.DeploymentProgressing)
+	failing := progressing != nil && progressing.Status == corev1.ConditionFalse
+	rolledOut := progressing != nil && progressing.Reason == reasonNewReplicaSetAvailable
+	createFailure := deploymentCondition(d, appsv1.DeploymentReplicaFailure)
 	switch {
+	case failing && progressing.Reason == reasonReplicaSetCreateError:
+		return DeploymentStalled
 	case st.ObservedGeneration < d.Generation:
 		return DeploymentProgressing
-	case progressing != nil && progressing.Status == corev1.ConditionFalse:
-		return DeploymentStalled
 	case want == 0 && st.Replicas == 0:
 		return DeploymentScaledToZero
 	case want == 0:
@@ -66,11 +80,15 @@ func DeploymentStatus(d *appsv1.Deployment) string {
 		return DeploymentPaused
 	case d.Spec.Paused:
 		return DeploymentDegraded
+	case failing:
+		return DeploymentStalled
+	case rolledOut && st.AvailableReplicas < want && createFailure != nil && createFailure.Status == corev1.ConditionTrue:
+		return DeploymentDegraded
 	case st.UpdatedReplicas < want || st.Replicas > st.UpdatedReplicas:
 		return DeploymentProgressing
 	case st.AvailableReplicas >= want:
 		return DeploymentAvailable
-	case progressing != nil && progressing.Reason != reasonNewReplicaSetAvailable:
+	case progressing != nil && !rolledOut:
 		return DeploymentProgressing
 	default:
 		return DeploymentDegraded
@@ -164,7 +182,9 @@ const PodDeploymentIndex = "clusterview.deployment"
 // IndexPodDeployment extracts the deployment name for the PodDeploymentIndex.
 //
 // The name comes from the pod's controlling ReplicaSet, which the deployment controller names
-// <deployment>-<pod-template-hash>. Pods of ReplicaSets not named that way are not indexed.
+// <deployment>-<pod-template-hash>. Pods of ReplicaSets not named that way are not indexed
+// under their deployment; this includes deployments whose name is so long (over about 240
+// characters) that the controller shortens it.
 // That the Deployment exists is not checked.
 func IndexPodDeployment(obj client.Object) []string {
 	p, ok := obj.(*corev1.Pod)

@@ -84,11 +84,12 @@ type NodeSummary struct {
 type DeploymentStatusCounts struct {
 	// Available: all wanted replicas are updated and available.
 	Available int32 `json:"available"`
-	// Progressing: a rollout or scale-down is under way.
+	// Progressing: a rollout, or scaling to zero, is under way.
 	Progressing int32 `json:"progressing"`
-	// Degraded: fewer replicas are available than wanted, outside a rollout.
+	// Degraded: fewer replicas are available than wanted, outside a rollout. Includes replicas
+	// starting after a scale-up.
 	Degraded int32 `json:"degraded"`
-	// Stalled: the rollout failed to progress, e.g. it exceeded its progress deadline.
+	// Stalled: the rollout failed, e.g. it exceeded its progress deadline.
 	Stalled int32 `json:"stalled"`
 	// Paused: the rollout is paused, with enough replicas available.
 	Paused int32 `json:"paused"`
