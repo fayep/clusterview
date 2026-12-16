@@ -35,14 +35,17 @@ spec:
     - jsonPath: .status.podPhases.failed
       name: Failed
       type: integer
+    - jsonPath: .status.deploymentCount
+      name: Deployments
+      type: integer
     - jsonPath: .status.lastSyncTime
       name: Last Sync
       type: date
     name: v1alpha1
     schema:
       openAPIV3Schema:
-        description: ClusterView is a cluster-scoped request to aggregate Node and
-          Pod state into status.
+        description: ClusterView is a cluster-scoped request to aggregate Node, Pod
+          and Deployment state into status.
         properties:
           apiVersion:
             description: |-
@@ -64,9 +67,58 @@ spec:
           spec:
             description: ClusterViewSpec configures what the operator observes.
             properties:
+              deploymentSelector:
+                description: |-
+                  DeploymentSelector restricts which deployments are counted, by their labels. It applies in
+                  addition to Namespaces. Empty or nil selects all deployments. It doesn't affect which
+                  pods are counted, and NodeSelector doesn't affect deployments.
+                properties:
+                  matchExpressions:
+                    description: matchExpressions is a list of label selector requirements.
+                      The requirements are ANDed.
+                    items:
+                      description: |-
+                        A label selector requirement is a selector that contains values, a key, and an operator that
+                        relates the key and values.
+                      properties:
+                        key:
+                          description: key is the label key that the selector applies
+                            to.
+                          type: string
+                        operator:
+                          description: |-
+                            operator represents a key's relationship to a set of values.
+                            Valid operators are In, NotIn, Exists and DoesNotExist.
+                          type: string
+                        values:
+                          description: |-
+                            values is an array of string values. If the operator is In or NotIn,
+                            the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                            the values array must be empty. This array is replaced during a strategic
+                            merge patch.
+                          items:
+                            type: string
+                          type: array
+                          x-kubernetes-list-type: atomic
+                      required:
+                      - key
+                      - operator
+                      type: object
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  matchLabels:
+                    additionalProperties:
+                      type: string
+                    description: |-
+                      matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                      map is equivalent to an element of matchExpressions, whose key field is "key", the
+                      operator is "In", and the values array contains only "value". The requirements are ANDed.
+                    type: object
+                type: object
+                x-kubernetes-map-type: atomic
               namespaces:
-                description: Namespaces restricts pod aggregation to these namespaces.
-                  Empty means all namespaces.
+                description: Namespaces restricts pod and deployment aggregation to
+                  these namespaces. Empty means all namespaces.
                 items:
                   type: string
                 maxItems: 256
@@ -124,7 +176,7 @@ spec:
                 default: 30s
                 description: |-
                   RefreshInterval is the maximum time between status refreshes. The status is also
-                  refreshed immediately whenever a relevant Node or Pod changes; this interval acts as a
+                  refreshed immediately whenever a relevant Node, Pod or Deployment changes; this interval acts as a
                   periodic resync and heartbeat for status.lastSyncTime. Minimum 5s.
                 pattern: ^([0-9]+(\.[0-9]+)?(ms|s|m|h))+$
                 type: string
@@ -196,6 +248,48 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              deploymentCount:
+                description: DeploymentCount counts the selected deployments.
+                format: int32
+                type: integer
+              deploymentStatuses:
+                description: DeploymentStatusCounts counts deployments by status.
+                properties:
+                  available:
+                    description: 'Available: all wanted replicas are updated and available.'
+                    format: int32
+                    type: integer
+                  degraded:
+                    description: 'Degraded: fewer replicas are available than wanted,
+                      outside a rollout.'
+                    format: int32
+                    type: integer
+                  paused:
+                    description: 'Paused: the rollout is paused, with enough replicas
+                      available.'
+                    format: int32
+                    type: integer
+                  progressing:
+                    description: 'Progressing: a rollout or scale-down is under way.'
+                    format: int32
+                    type: integer
+                  scaledToZero:
+                    description: 'ScaledToZero: no replicas are wanted.'
+                    format: int32
+                    type: integer
+                  stalled:
+                    description: 'Stalled: the rollout failed to progress, e.g. it
+                      exceeded its progress deadline.'
+                    format: int32
+                    type: integer
+                required:
+                - available
+                - degraded
+                - paused
+                - progressing
+                - scaledToZero
+                - stalled
+                type: object
               lastSyncTime:
                 description: LastSyncTime is when the status was last written.
                 format: date-time
@@ -273,6 +367,39 @@ spec:
                 - unknown
                 type: object
               readyNodes:
+                format: int32
+                type: integer
+              unhealthyDeployments:
+                description: |-
+                  UnhealthyDeployments lists the selected deployments that are Degraded or Stalled, sorted by
+                  namespace and name. At most MaxStatusUnhealthyDeployments are listed; see
+                  UnhealthyDeploymentsOmitted.
+                items:
+                  description: UnhealthyDeployment identifies a deployment that needs
+                    attention.
+                  properties:
+                    name:
+                      type: string
+                    namespace:
+                      type: string
+                    status:
+                      description: Status is Degraded or Stalled.
+                      type: string
+                  required:
+                  - name
+                  - namespace
+                  - status
+                  type: object
+                maxItems: 100
+                type: array
+                x-kubernetes-list-map-keys:
+                - namespace
+                - name
+                x-kubernetes-list-type: map
+              unhealthyDeploymentsOmitted:
+                description: |-
+                  UnhealthyDeploymentsOmitted counts unhealthy deployments not listed in UnhealthyDeployments
+                  because of the MaxStatusUnhealthyDeployments limit.
                 format: int32
                 type: integer
               unscheduledPods:

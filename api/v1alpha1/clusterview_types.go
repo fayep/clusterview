@@ -19,12 +19,16 @@ const (
 	// Larger clusters list the first MaxStatusNodes by name and report the rest in
 	// status.nodesOmitted. Keep in sync with the MaxItems marker on Nodes.
 	MaxStatusNodes = 5000
+
+	// MaxStatusUnhealthyDeployments is the most deployments listed in
+	// status.unhealthyDeployments. Keep in sync with the MaxItems marker on UnhealthyDeployments.
+	MaxStatusUnhealthyDeployments = 100
 )
 
 // ClusterViewSpec configures what the operator observes.
 // +kubebuilder:validation:XValidation:rule="!has(self.refreshInterval) || duration(self.refreshInterval) >= duration('5s')",message="refreshInterval must be at least 5s"
 type ClusterViewSpec struct {
-	// Namespaces restricts pod aggregation to these namespaces. Empty means all namespaces.
+	// Namespaces restricts pod and deployment aggregation to these namespaces. Empty means all namespaces.
 	// +optional
 	// +listType=set
 	// +kubebuilder:validation:MaxItems=256
@@ -35,8 +39,14 @@ type ClusterViewSpec struct {
 	// +optional
 	NodeSelector *metav1.LabelSelector `json:"nodeSelector,omitempty"`
 
+	// DeploymentSelector restricts which deployments are counted, by their labels. It applies in
+	// addition to Namespaces. Empty or nil selects all deployments. It doesn't affect which
+	// pods are counted, and NodeSelector doesn't affect deployments.
+	// +optional
+	DeploymentSelector *metav1.LabelSelector `json:"deploymentSelector,omitempty"`
+
 	// RefreshInterval is the maximum time between status refreshes. The status is also
-	// refreshed immediately whenever a relevant Node or Pod changes; this interval acts as a
+	// refreshed immediately whenever a relevant Node, Pod or Deployment changes; this interval acts as a
 	// periodic resync and heartbeat for status.lastSyncTime. Minimum 5s.
 	// +optional
 	// +kubebuilder:default="30s"
@@ -68,6 +78,30 @@ type NodeSummary struct {
 	Ready bool   `json:"ready"`
 	// +optional
 	PodCount int32 `json:"podCount"`
+}
+
+// DeploymentStatusCounts counts deployments by status.
+type DeploymentStatusCounts struct {
+	// Available: all wanted replicas are updated and available.
+	Available int32 `json:"available"`
+	// Progressing: a rollout or scale-down is under way.
+	Progressing int32 `json:"progressing"`
+	// Degraded: fewer replicas are available than wanted, outside a rollout.
+	Degraded int32 `json:"degraded"`
+	// Stalled: the rollout failed to progress, e.g. it exceeded its progress deadline.
+	Stalled int32 `json:"stalled"`
+	// Paused: the rollout is paused, with enough replicas available.
+	Paused int32 `json:"paused"`
+	// ScaledToZero: no replicas are wanted.
+	ScaledToZero int32 `json:"scaledToZero"`
+}
+
+// UnhealthyDeployment identifies a deployment that needs attention.
+type UnhealthyDeployment struct {
+	Namespace string `json:"namespace"`
+	Name      string `json:"name"`
+	// Status is Degraded or Stalled.
+	Status string `json:"status"`
 }
 
 // ClusterViewStatus is the aggregated cluster summary written by the controller.
@@ -112,13 +146,35 @@ type ClusterViewStatus struct {
 	// +optional
 	NodesOmitted int32 `json:"nodesOmitted,omitempty"`
 
+	// DeploymentCount counts the selected deployments.
+	// +optional
+	DeploymentCount int32 `json:"deploymentCount"`
+
+	// +optional
+	DeploymentStatuses DeploymentStatusCounts `json:"deploymentStatuses"`
+
+	// UnhealthyDeployments lists the selected deployments that are Degraded or Stalled, sorted by
+	// namespace and name. At most MaxStatusUnhealthyDeployments are listed; see
+	// UnhealthyDeploymentsOmitted.
+	// +optional
+	// +listType=map
+	// +listMapKey=namespace
+	// +listMapKey=name
+	// +kubebuilder:validation:MaxItems=100
+	UnhealthyDeployments []UnhealthyDeployment `json:"unhealthyDeployments,omitempty"`
+
+	// UnhealthyDeploymentsOmitted counts unhealthy deployments not listed in UnhealthyDeployments
+	// because of the MaxStatusUnhealthyDeployments limit.
+	// +optional
+	UnhealthyDeploymentsOmitted int32 `json:"unhealthyDeploymentsOmitted,omitempty"`
+
 	// +optional
 	// +listType=map
 	// +listMapKey=type
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 }
 
-// ClusterView is a cluster-scoped request to aggregate Node and Pod state into status.
+// ClusterView is a cluster-scoped request to aggregate Node, Pod and Deployment state into status.
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:scope=Cluster,shortName=cv
@@ -128,6 +184,7 @@ type ClusterViewStatus struct {
 // +kubebuilder:printcolumn:name="Running",type=integer,JSONPath=`.status.podPhases.running`
 // +kubebuilder:printcolumn:name="Pending",type=integer,JSONPath=`.status.podPhases.pending`
 // +kubebuilder:printcolumn:name="Failed",type=integer,JSONPath=`.status.podPhases.failed`
+// +kubebuilder:printcolumn:name="Deployments",type=integer,JSONPath=`.status.deploymentCount`
 // +kubebuilder:printcolumn:name="Last Sync",type=date,JSONPath=`.status.lastSyncTime`
 type ClusterView struct {
 	metav1.TypeMeta   `json:",inline"`

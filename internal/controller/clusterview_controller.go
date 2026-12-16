@@ -50,6 +50,7 @@ type ClusterViewReconciler struct {
 // +kubebuilder:rbac:groups=clusterview.example.com,resources=clusterviews/status,verbs=update
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=list;watch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=list;watch
+// +kubebuilder:rbac:groups=apps,resources=deployments,verbs=list;watch
 
 // Reconcile computes the summary for one ClusterView and writes it to status when it changed
 // or when the refresh interval has elapsed since the last write.

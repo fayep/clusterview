@@ -211,7 +211,7 @@ func equal(t *testing.T, what string, want, got any) {
 
 func TestTrimDropsUnreadFields(t *testing.T) {
 	p := trimPod(t, realisticPod(t))
-	if p.Annotations != nil || p.Labels != nil || p.ManagedFields != nil || p.OwnerReferences != nil ||
+	if p.Annotations != nil || len(p.Labels) != 1 || p.ManagedFields != nil || len(p.OwnerReferences) != 1 || p.OwnerReferences[0].UID != "" ||
 		p.Spec.Volumes != nil || p.Spec.Containers[0].Env != nil || p.Spec.Containers[0].LivenessProbe != nil ||
 		p.Status.Conditions != nil || p.Status.ContainerStatuses[0].ImageID != "" {
 		t.Errorf("pod kept unread fields: %+v", p)

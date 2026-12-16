@@ -1,4 +1,4 @@
-// Package cluster turns Nodes and Pods into the aggregated views used by both the
+// Package cluster turns Nodes, Pods and Deployments into the aggregated views used by both the
 // controller (ClusterView status) and the HTTP API. Build and the Convert functions are pure;
 // Reader does the listing.
 package cluster
@@ -78,6 +78,39 @@ type Pod struct {
 	Containers []Container `json:"containers"`
 }
 
+// DeploymentCondition mirrors appsv1.DeploymentCondition with only the fields the UI needs.
+type DeploymentCondition struct {
+	Type               string    `json:"type"`
+	Status             string    `json:"status"`
+	Reason             string    `json:"reason,omitempty"`
+	Message            string    `json:"message,omitempty"`
+	LastTransitionTime time.Time `json:"lastTransitionTime"`
+}
+
+// Deployment is the API representation of a Deployment.
+type Deployment struct {
+	Namespace string `json:"namespace"`
+	Name      string `json:"name"`
+	Status    string `json:"status"` // see DeploymentStatus
+
+	Replicas          int32 `json:"replicas"` // wanted (spec.replicas)
+	UpdatedReplicas   int32 `json:"updatedReplicas"`
+	ReadyReplicas     int32 `json:"readyReplicas"`
+	AvailableReplicas int32 `json:"availableReplicas"`
+
+	Strategy   string                `json:"strategy,omitempty"`
+	Images     []string              `json:"images"` // one per container, in spec order
+	CreatedAt  time.Time             `json:"createdAt"`
+	Deleting   bool                  `json:"deleting,omitempty"`
+	Conditions []DeploymentCondition `json:"conditions"`
+}
+
+// DeploymentSummary counts deployments.
+type DeploymentSummary struct {
+	Total    int            `json:"total"`
+	Statuses map[string]int `json:"statuses"` // has a key for every DeploymentStatus value
+}
+
 // Summary is the cluster-wide aggregate.
 type Summary struct {
 	Nodes           int            `json:"nodes"`
@@ -89,6 +122,8 @@ type Summary struct {
 	Capacity        Resources      `json:"capacity"`
 	Allocatable     Resources      `json:"allocatable"`
 	Requested       Resources      `json:"requested"`
+
+	Deployments DeploymentSummary `json:"deployments"`
 }
 
 // Snapshot is the full aggregated state for a filter.
@@ -96,4 +131,6 @@ type Snapshot struct {
 	GeneratedAt time.Time `json:"generatedAt"`
 	Summary     Summary   `json:"summary"`
 	Nodes       []Node    `json:"nodes"`
+	// Deployments is left out of the JSON; the HTTP API serves the list separately.
+	Deployments []Deployment `json:"-"`
 }

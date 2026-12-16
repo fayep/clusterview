@@ -1,15 +1,17 @@
 package cluster
 
 import (
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// TrimPod and TrimNode are informer cache transforms (cache.Options.ByObject[...].Transform).
-// They keep only the fields that this package, the controller's predicates and map functions,
-// and the PodNodeNameIndex read, so the cache holds a fraction of each object. Anything that
-// starts reading another Pod or Node field from the cache must add it here, or it will be
-// empty. TestTrimPreservesEverythingRead checks this for every field currently read.
+// TrimPod, TrimNode and TrimDeployment are informer cache transforms
+// (cache.Options.ByObject[...].Transform). They keep only the fields that this package, the
+// controller's predicates and map functions, and the Pod indexes read, so the cache holds a
+// fraction of each object. Anything that starts reading another Pod, Node or Deployment field
+// from the cache must add it here, or it will be empty. TestTrimPreservesEverythingRead checks
+// this for every field currently read.
 //
 // Objects of any other type are returned unchanged.
 
@@ -33,6 +35,13 @@ func TrimPod(obj any) (any, error) {
 			Reason: p.Status.Reason,
 			PodIP:  p.Status.PodIP,
 		},
+	}
+	// IndexPodDeployment needs the controlling owner and the pod template hash.
+	if c := metav1.GetControllerOfNoCopy(p); c != nil {
+		out.OwnerReferences = []metav1.OwnerReference{{APIVersion: c.APIVersion, Kind: c.Kind, Name: c.Name, Controller: c.Controller}}
+	}
+	if hash := p.Labels[appsv1.DefaultDeploymentUniqueLabelKey]; hash != "" {
+		out.Labels = map[string]string{appsv1.DefaultDeploymentUniqueLabelKey: hash}
 	}
 	if len(p.Status.ContainerStatuses) > 0 {
 		out.Status.ContainerStatuses = make([]corev1.ContainerStatus, len(p.Status.ContainerStatuses))
@@ -91,6 +100,40 @@ func TrimNode(obj any) (any, error) {
 			},
 		},
 	}, nil
+}
+
+// TrimDeployment returns a copy of an *appsv1.Deployment holding only the fields ClusterView
+// reads. Annotations and the pod template's env are never kept: both can hold secrets (the
+// last-applied-configuration annotation repeats the whole spec).
+func TrimDeployment(obj any) (any, error) {
+	d, ok := obj.(*appsv1.Deployment)
+	if !ok {
+		return obj, nil
+	}
+	out := &appsv1.Deployment{
+		TypeMeta:   d.TypeMeta,
+		ObjectMeta: trimMeta(&d.ObjectMeta, true),
+		Spec: appsv1.DeploymentSpec{
+			Replicas: d.Spec.Replicas,
+			Paused:   d.Spec.Paused,
+			Strategy: appsv1.DeploymentStrategy{Type: d.Spec.Strategy.Type},
+		},
+		Status: appsv1.DeploymentStatus{
+			ObservedGeneration: d.Status.ObservedGeneration,
+			Replicas:           d.Status.Replicas,
+			UpdatedReplicas:    d.Status.UpdatedReplicas,
+			ReadyReplicas:      d.Status.ReadyReplicas,
+			AvailableReplicas:  d.Status.AvailableReplicas,
+			Conditions:         d.Status.Conditions,
+		},
+	}
+	if cs := d.Spec.Template.Spec.Containers; len(cs) > 0 {
+		out.Spec.Template.Spec.Containers = make([]corev1.Container, len(cs))
+		for i, c := range cs {
+			out.Spec.Template.Spec.Containers[i] = corev1.Container{Name: c.Name, Image: c.Image}
+		}
+	}
+	return out, nil
 }
 
 // trimMeta keeps identity, versioning and lifecycle metadata (which the cache and informers

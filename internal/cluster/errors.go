@@ -8,3 +8,7 @@ import (
 func errNodeFiltered(name string) error {
 	return apierrors.NewNotFound(schema.GroupResource{Resource: "nodes"}, name)
 }
+
+func errDeploymentFiltered(name string) error {
+	return apierrors.NewNotFound(schema.GroupResource{Group: "apps", Resource: "deployments"}, name)
+}

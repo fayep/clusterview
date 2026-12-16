@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
@@ -100,11 +101,12 @@ func run() error {
 		Cache: cache.Options{
 			// Cached objects have no managedFields; nothing reading from the cache may rely on them.
 			DefaultTransform: cache.TransformStripManagedFields(),
-			// Pods and Nodes are cached with only the fields ClusterView reads (see
-			// cluster.TrimPod / TrimNode); these replace the default transform for those types.
+			// Pods, Nodes and Deployments are cached with only the fields ClusterView reads (see
+			// cluster.TrimPod, TrimNode and TrimDeployment); these replace the default transform for those types.
 			ByObject: map[client.Object]cache.ByObject{
-				&corev1.Pod{}:  {Transform: cluster.TrimPod},
-				&corev1.Node{}: {Transform: cluster.TrimNode},
+				&corev1.Pod{}:        {Transform: cluster.TrimPod},
+				&corev1.Node{}:       {Transform: cluster.TrimNode},
+				&appsv1.Deployment{}: {Transform: cluster.TrimDeployment},
 			},
 		},
 	})
@@ -115,6 +117,9 @@ func run() error {
 	ctx := ctrl.SetupSignalHandler()
 	if err := mgr.GetFieldIndexer().IndexField(ctx, &corev1.Pod{}, cluster.PodNodeNameIndex, cluster.IndexPodNodeName); err != nil {
 		return fmt.Errorf("indexing pods by node: %w", err)
+	}
+	if err := mgr.GetFieldIndexer().IndexField(ctx, &corev1.Pod{}, cluster.PodDeploymentIndex, cluster.IndexPodDeployment); err != nil {
+		return fmt.Errorf("indexing pods by deployment: %w", err)
 	}
 
 	if err := (&controller.ClusterViewReconciler{Client: mgr.GetClient()}).SetupWithManager(mgr); err != nil {
