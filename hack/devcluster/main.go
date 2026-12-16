@@ -1,10 +1,11 @@
 // Command devcluster starts a throwaway kube-apiserver + etcd (envtest), installs the CRD,
-// seeds fake Nodes, Pods, Events and ClusterViews, and keeps mutating them so the UI has live
-// data to show. It writes a kubeconfig the operator can be pointed at:
+// seeds fake Nodes, Pods, Deployments, Events and ClusterViews, and keeps mutating them so the UI
+// has live data to show. It writes a kubeconfig the operator can be pointed at:
 //
 //	make dev   # runs this and the operator together
 //
-// There is no kubelet, so pod logs are unavailable in this mode; use kind for that.
+// There is no kubelet, so pod logs are unavailable in this mode; use kind for that. There is no
+// deployment controller either: this command creates the Deployments' pods and sets their status.
 package main
 
 import (
@@ -75,7 +76,8 @@ func run() error {
 	}
 	fmt.Printf("devcluster ready; kubeconfig written to %s\n", kubeconfig)
 
-	// Churn: flip pod phases, bump restarts, toggle a node's readiness, emit events.
+	// Churn: flip pod phases, bump restarts, roll out a deployment, toggle a node's readiness,
+	// emit events.
 	t := time.NewTicker(4 * time.Second)
 	defer t.Stop()
 	for {
@@ -92,7 +94,8 @@ func run() error {
 
 type seeder struct {
 	c    client.Client
-	pods []*corev1.Pod
+	pods []*corev1.Pod // pods without a Deployment
+	deps map[string]*deployment
 	tick int
 }
 
@@ -105,16 +108,13 @@ var nodeSpecs = []struct {
 	{"worker-b1", "worker", "16", "64Gi"},
 }
 
+// workloads have no Deployment, only pods.
 var workloads = []struct {
 	ns, name string
 	replicas int
 	cpu, mem string
 }{
-	{"kube-system", "coredns", 2, "100m", "70Mi"},
 	{"kube-system", "kube-proxy", 4, "50m", "64Mi"},
-	{"kube-system", "metrics-server", 1, "100m", "200Mi"},
-	{"shop", "frontend", 3, "250m", "256Mi"},
-	{"shop", "checkout", 2, "500m", "512Mi"},
 	{"shop", "postgres", 1, "1", "2Gi"},
 	{"batch", "report-job", 2, "2", "4Gi"},
 }
@@ -157,42 +157,29 @@ func (s *seeder) seed(ctx context.Context) error {
 
 	for _, w := range workloads {
 		for r := range w.replicas {
-			node := nodeSpecs[1+(r+len(w.name))%3].name
+			node := workerFor(w.name, r)
 			if w.name == "kube-proxy" {
 				node = nodeSpecs[r].name
 			}
-			p := &corev1.Pod{
-				ObjectMeta: metav1.ObjectMeta{Namespace: w.ns, Name: fmt.Sprintf("%s-%d", w.name, r)},
-				Spec: corev1.PodSpec{NodeName: node, Containers: []corev1.Container{{
-					Name: w.name, Image: "registry.example.com/" + w.name + ":1.0",
-					Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{
-						corev1.ResourceCPU: resource.MustParse(w.cpu), corev1.ResourceMemory: resource.MustParse(w.mem),
-					}},
-				}}},
-			}
-			if err := s.c.Create(ctx, p); err != nil {
-				return fmt.Errorf("creating pod %s/%s: %w", p.Namespace, p.Name, err)
-			}
-			p.Status = podStatus(w.name, corev1.PodRunning, 0)
-			if err := s.c.Status().Update(ctx, p); err != nil {
-				return fmt.Errorf("setting status of pod %s/%s: %w", p.Namespace, p.Name, err)
+			p := newPod(w.ns, fmt.Sprintf("%s-%d", w.name, r), w.name, image(w.name, 0), node, w.cpu, w.mem)
+			if err := s.createPod(ctx, p, corev1.PodRunning); err != nil {
+				return err
 			}
 			s.pods = append(s.pods, p)
 		}
 	}
-	// One unschedulable pod.
-	pending := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "shop", Name: "gpu-inference-0"},
-		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "inference", Image: "registry.example.com/inference:2.1"}}},
-	}
-	if err := s.c.Create(ctx, pending); err != nil {
-		return fmt.Errorf("creating pod %s/%s: %w", pending.Namespace, pending.Name, err)
+	if err := s.seedDeployments(ctx); err != nil {
+		return err
 	}
 
 	for _, cv := range []*cvv1.ClusterView{
 		{ObjectMeta: metav1.ObjectMeta{Name: "cluster"}, Spec: cvv1.ClusterViewSpec{RefreshInterval: &metav1.Duration{Duration: 30 * time.Second}}},
 		{ObjectMeta: metav1.ObjectMeta{Name: "shop"}, Spec: cvv1.ClusterViewSpec{Namespaces: []string{"shop"}}},
 		{ObjectMeta: metav1.ObjectMeta{Name: "pool-a"}, Spec: cvv1.ClusterViewSpec{NodeSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"pool": "a"}}}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "storefront"}, Spec: cvv1.ClusterViewSpec{
+			Namespaces:         []string{"shop"},
+			DeploymentSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"team": "storefront"}},
+		}},
 	} {
 		if err := s.c.Create(ctx, cv); err != nil {
 			return fmt.Errorf("creating ClusterView %s: %w", cv.Name, err)
@@ -203,8 +190,9 @@ func (s *seeder) seed(ctx context.Context) error {
 
 func (s *seeder) churn(ctx context.Context) error {
 	s.tick++
-	// A crash-looping checkout pod.
-	p := s.pods[len(s.pods)-4]
+	// A crash-looping checkout pod, which leaves its Deployment a replica short on even ticks.
+	checkout := s.deps["checkout"]
+	p := checkout.pods[len(checkout.pods)-1]
 	if err := s.c.Get(ctx, client.ObjectKeyFromObject(p), p); err != nil {
 		return err
 	}
@@ -222,6 +210,16 @@ func (s *seeder) churn(ctx context.Context) error {
 	}
 	if err := s.event(ctx, p.Namespace, "Pod", p.Name, "Warning", "BackOff", "Back-off restarting failed container"); err != nil {
 		return err
+	}
+	if err := s.syncDeployment(ctx, checkout); err != nil {
+		return err
+	}
+
+	// frontend rolls out a new version every rolloutEvery ticks, one pod per tick.
+	if step := s.tick%rolloutEvery - rolloutStart; step >= 0 {
+		if err := s.rolloutStep(ctx, s.deps["frontend"], step); err != nil {
+			return err
+		}
 	}
 
 	// Batch jobs alternate between Running and Succeeded/Failed.
@@ -260,13 +258,55 @@ func (s *seeder) churn(ctx context.Context) error {
 
 func (s *seeder) event(ctx context.Context, ns, kind, name, typ, reason, msg string) error {
 	now := metav1.Now()
+	src := corev1.EventSource{Component: "kubelet", Host: name}
+	if kind == "Deployment" {
+		src = corev1.EventSource{Component: "deployment-controller"}
+	}
 	return s.c.Create(ctx, &corev1.Event{
 		ObjectMeta:     metav1.ObjectMeta{Namespace: ns, GenerateName: name + "."},
 		InvolvedObject: corev1.ObjectReference{Kind: kind, Name: name, Namespace: map[bool]string{true: "", false: ns}[kind == "Node"]},
 		Type:           typ, Reason: reason, Message: msg, Count: 1,
 		FirstTimestamp: now, LastTimestamp: now,
-		Source: corev1.EventSource{Component: "kubelet", Host: name},
+		Source: src,
 	})
+}
+
+// workerFor spreads a workload's pods over the worker nodes.
+func workerFor(name string, replica int) string {
+	return nodeSpecs[1+(replica+len(name))%3].name
+}
+
+func image(name string, minor int) string {
+	return fmt.Sprintf("registry.example.com/%s:1.%d", name, minor)
+}
+
+// newPod returns a single-container pod. An empty node leaves it unscheduled.
+func newPod(ns, name, container, img, node, cpu, mem string) *corev1.Pod {
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name},
+		Spec: corev1.PodSpec{NodeName: node, Containers: []corev1.Container{{
+			Name: container, Image: img,
+			Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{
+				corev1.ResourceCPU: resource.MustParse(cpu), corev1.ResourceMemory: resource.MustParse(mem),
+			}},
+		}}},
+	}
+}
+
+// createPod creates the pod and gives it the status of a pod in that phase. Unscheduled pods
+// keep the empty status the API server gives them.
+func (s *seeder) createPod(ctx context.Context, p *corev1.Pod, phase corev1.PodPhase) error {
+	if err := s.c.Create(ctx, p); err != nil {
+		return fmt.Errorf("creating pod %s/%s: %w", p.Namespace, p.Name, err)
+	}
+	if p.Spec.NodeName == "" {
+		return nil
+	}
+	p.Status = podStatus(p.Spec.Containers[0].Name, phase, 0)
+	if err := s.c.Status().Update(ctx, p); err != nil {
+		return fmt.Errorf("setting status of pod %s/%s: %w", p.Namespace, p.Name, err)
+	}
+	return nil
 }
 
 func nodeConditions(ready bool) []corev1.NodeCondition {

@@ -4,7 +4,7 @@
 #
 # Targets KUBE_CONTEXT if set, otherwise the current kubeconfig context. Needs kubectl (or
 # KUBECTL=<path>), jq and curl. Creates and deletes a short-lived probe pod (e2e-probe, a pause
-# container) in the operator's namespace.
+# container) and probe Deployment (e2e-probe, zero replicas) in the operator's namespace.
 set -euo pipefail
 
 KUBECTL=${KUBECTL:-kubectl}
@@ -39,6 +39,15 @@ dump() {
   kubectl -n "$NS" logs deploy/clusterview --tail=80 >&2 || true
 }
 
+# On exit, stop the port-forward and delete a probe object that a failed check left behind.
+PF=""
+probe="" # type/name of the probe object that exists right now, if any
+cleanup() {
+  if [[ -n "$PF" ]]; then kill "$PF" 2>/dev/null || true; fi
+  if [[ -n "$probe" ]]; then kubectl -n "$NS" delete "$probe" --ignore-not-found --wait=false >/dev/null || true; fi
+}
+trap cleanup EXIT
+
 echo "Rollout"
 kubectl -n "$NS" rollout status deploy/clusterview --timeout=180s >/dev/null || fail "deployment not ready"
 pass "deployment ready"
@@ -61,6 +70,16 @@ sys_match() {
 }
 retry 30 sys_match || fail "namespace-filtered view podCount=$sys_pods, want $want_sys"
 pass "namespace filter: system view counts $sys_pods pods"
+count_deployments() { # namespace
+  kubectl get deployments.apps -n "$1" --no-headers | wc -l | tr -d ' '
+}
+sys_deps_match() {
+  sys_deps=$(kubectl get clusterview system -o jsonpath='{.status.deploymentCount}')
+  want_deps=$(($(count_deployments kube-system) + $(count_deployments "$NS")))
+  [[ "$sys_deps" == "$want_deps" ]]
+}
+retry 30 sys_deps_match || fail "namespace-filtered view deploymentCount=$sys_deps, want $want_deps"
+pass "namespace filter: system view counts $sys_deps deployments"
 
 # Event-driven update: create a pod in a watched namespace and expect status to converge to the
 # live pod count (other pods, e.g. a terminating replica, may change it concurrently) well
@@ -71,11 +90,25 @@ pass "namespace filter: system view counts $sys_pods pods"
 # workqueue depth, other churn). It must stay well below the 60s resync, or a pass no longer
 # shows that the watch path worked. Investigate a flake before raising it.
 kubectl -n "$NS" delete pod e2e-probe --ignore-not-found --wait=true >/dev/null
+probe=pod/e2e-probe
 kubectl -n "$NS" run e2e-probe --image=registry.k8s.io/pause:3.10 --restart=Never \
   --overrides='{"spec":{"securityContext":{"runAsNonRoot":true,"runAsUser":65535,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"e2e-probe","image":"registry.k8s.io/pause:3.10","securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}}]}}' >/dev/null
 retry 15 sys_match || fail "status.podCount=$sys_pods did not converge to $want_sys within 15s of a new pod"
 kubectl -n "$NS" delete pod e2e-probe --wait=false >/dev/null
+probe=""
 pass "status reacts to pod creation via watch (no resync wait)"
+
+# The same for a Deployment. Zero replicas, so it starts no pods and pulls no image.
+kubectl -n "$NS" delete deployment.apps e2e-probe --ignore-not-found --wait=true >/dev/null
+retry 15 sys_deps_match || fail "status.deploymentCount=$sys_deps, want $want_deps before creating the probe deployment"
+before=$sys_deps
+probe=deployment.apps/e2e-probe
+kubectl -n "$NS" create deployment e2e-probe --image=registry.k8s.io/pause:3.10 --replicas=0 >/dev/null
+retry 15 sys_deps_match || fail "status.deploymentCount=$sys_deps did not converge to $want_deps within 15s of a new deployment (was $before)"
+kubectl -n "$NS" delete deployment.apps e2e-probe --wait=true >/dev/null
+probe=""
+retry 15 sys_deps_match || fail "status.deploymentCount=$sys_deps did not converge to $want_deps within 15s of deleting a deployment"
+pass "status reacts to deployment creation and deletion via watch"
 
 echo "RBAC (least privilege)"
 check() { # verb resource[/subresource] expected
@@ -88,12 +121,14 @@ check list pods yes; check watch nodes yes; check get pods/log yes; check list e
 check update clusterviews/status yes
 check get secrets no; check delete pods no; check update clusterviews no; check create pods no
 check list configmaps no
+check list deployments.apps yes; check watch deployments.apps yes
+check get deployments.apps no; check create deployments.apps no; check update deployments.apps no
+check patch deployments.apps no; check delete deployments.apps no
 pass "service account can do exactly what it needs"
 
 echo "HTTP API"
 kubectl -n "$NS" port-forward svc/clusterview "${PORT}:80" >/dev/null 2>&1 &
 PF=$!
-trap 'kill $PF 2>/dev/null || true' EXIT
 for _ in $(seq 30); do curl -sf "$BASE/api/views" >/dev/null && break; sleep 1; done
 
 api_nodes=$(curl -sf "$BASE/api/cluster" | jq '.summary.nodes')
@@ -120,6 +155,35 @@ pass "/api/nodes/$node/events"
 
 [[ $(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/nodes/does-not-exist") == 404 ]] || fail "missing node should 404"
 pass "missing node returns 404"
+
+# The API reads its own cache, which can be briefly behind kubectl.
+api_deps_match() {
+  api_deps=$(curl -sf "$BASE/api/deployments" | jq 'length')
+  want_deps=$(kubectl get deployments.apps -A --no-headers | wc -l | tr -d ' ')
+  [[ "$api_deps" == "$want_deps" ]]
+}
+retry 10 api_deps_match || fail "/api/deployments lists $api_deps, want $want_deps"
+curl -sf "$BASE/api/deployments" | jq -e --arg ns "$NS" \
+  'map(select(.namespace == $ns and .name == "clusterview")) | length == 1 and .[0].replicas >= 1' >/dev/null \
+  || fail "/api/deployments does not list $NS/clusterview"
+pass "/api/deployments lists $api_deps deployments, including the operator's"
+
+# Compares pod names with the label selector's result: the operator matches pods to the
+# Deployment by ReplicaSet name, so this checks that against the names real controllers produce.
+dep_pods_match() {
+  dep_pods=$(curl -sf "$BASE/api/namespaces/$NS/deployments/clusterview" | jq -r '[.pods[].name] | sort | join(" ")')
+  want_pods=$(kubectl -n "$NS" get pods -l app.kubernetes.io/name=clusterview -o json | jq -r '[.items[].metadata.name] | sort | join(" ")')
+  [[ -n "$dep_pods" && "$dep_pods" == "$want_pods" ]]
+}
+retry 10 dep_pods_match || fail "/api/namespaces/$NS/deployments/clusterview pods='$dep_pods', want '$want_pods'"
+pass "/api/namespaces/$NS/deployments/clusterview lists its pods: $dep_pods"
+
+curl -sf "$BASE/api/namespaces/$NS/deployments/clusterview/events" | jq -e 'type == "array"' >/dev/null || fail "deployment events"
+pass "/api/namespaces/$NS/deployments/clusterview/events"
+
+[[ $(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/namespaces/$NS/deployments/does-not-exist") == 404 ]] \
+  || fail "missing deployment should 404"
+pass "missing deployment returns 404"
 
 pod=$(kubectl -n "$NS" get pods -l app.kubernetes.io/name=clusterview --field-selector=status.phase=Running -o jsonpath='{.items[0].metadata.name}')
 logs=$(curl -sf "$BASE/api/namespaces/$NS/pods/$pod/logs?tailLines=200" || true)
