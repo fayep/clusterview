@@ -78,10 +78,17 @@ main { max-width: 1400px; margin: 0 auto; padding: 20px 24px 48px; display: grid
 .tile { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; }
 .tile .label { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
 .tile .value { font-size: 26px; font-weight: 600; margin-top: 2px; font-variant-numeric: tabular-nums; }
-.tile .sub { color: var(--muted); font-size: 12.5px; margin-top: 4px; }
+.tile .sub { font-size: 12.5px; margin-top: 4px; }
+.tile .sub:not(.s-bad, .s-warn) { color: var(--muted); }
 
 .card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
 .card-head { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+
+.tabs { display: flex; gap: 4px; }
+.tabs button { border-color: transparent; background: none; font-size: 16px; font-weight: 600; color: var(--muted); }
+.tabs button:hover { background: var(--surface-2); }
+.tabs button[aria-selected="true"] { color: var(--text); background: var(--sel); border-color: var(--accent); }
+.tabs button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 
 .table-wrap { overflow-x: auto; }
 .table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
@@ -137,9 +144,9 @@ tr:hover .copy, .copyable:hover .copy, .version:hover .copy, .copy:focus-visible
 .kv { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; }
 .kv dt { color: var(--muted); }
 .kv dd { margin: 0; }
-.grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 8px 32px; }
+.grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(340px, 100%), 1fr)); gap: 8px 32px; }
 /* Grid items default to min-width: auto, which lets wide content overflow its column. */
-.grid-2 > * { min-width: 0; }
+main > *, .grid-2 > * { min-width: 0; }
 .small { font-size: 12px; }
 
 .toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }

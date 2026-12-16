@@ -29,12 +29,15 @@
 
     <section id="summary" class="tiles" aria-label="Cluster summary"></section>
 
-    <section class="card">
+    <section class="card" aria-label="Nodes and deployments">
       <div class="card-head">
-        <h2>Nodes</h2>
-        <span class="muted">Select a node to see its pods.</span>
+        <div class="tabs" role="tablist" aria-label="Show">
+          <button type="button" role="tab" id="tab-nodes" aria-controls="panel-nodes" aria-selected="true">Nodes</button>
+          <button type="button" role="tab" id="tab-deployments" aria-controls="panel-deployments" aria-selected="false" tabindex="-1">Deployments</button>
+        </div>
+        <span class="muted">Select a row to see its pods.</span>
       </div>
-      <div class="table-wrap">
+      <div id="panel-nodes" class="table-wrap" role="tabpanel" aria-labelledby="tab-nodes">
         <table id="nodes" class="table clickable">
           <thead>
             <tr>
@@ -47,9 +50,22 @@
           <tbody></tbody>
         </table>
       </div>
+      <div id="panel-deployments" class="table-wrap" role="tabpanel" aria-labelledby="tab-deployments" hidden>
+        <table id="deployments" class="table clickable">
+          <thead>
+            <tr>
+              <th>Status</th><th>Namespace</th><th>Name</th>
+              <th title="Available replicas vs. wanted">Available</th>
+              <th title="Replicas running the latest pod template">Updated</th>
+              <th>Images</th><th>Age</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
     </section>
 
-    <section id="node-detail" class="card" hidden></section>
+    <section id="detail" class="card" aria-label="Details" hidden></section>
   </main>
 
   <div id="announce" class="sr-only" role="status" aria-live="polite"></div>
