@@ -7,6 +7,7 @@ import (
 	"slices"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -33,10 +34,10 @@ const (
 	ReasonSnapshotFailed = "SnapshotFailed"
 )
 
-// ClusterViewReconciler aggregates Nodes and Pods into ClusterView status.
+// ClusterViewReconciler aggregates Nodes, Pods and Deployments into ClusterView status.
 //
 // It is level-triggered: every reconcile recomputes the full summary from the informer cache,
-// so it doesn't matter which Node/Pod event (or how many coalesced events) triggered it.
+// so it doesn't matter which watch event (or how many coalesced events) triggered it.
 type ClusterViewReconciler struct {
 	client.Client
 	// Now is injectable for tests.
@@ -103,9 +104,13 @@ func (r *ClusterViewReconciler) Reconcile(ctx context.Context, req reconcile.Req
 	desired := cv.Status.DeepCopy()
 	desired.ObservedGeneration = cv.Generation
 	applySnapshot(desired, snap)
-	msg := fmt.Sprintf("Observing %d nodes and %d pods", snap.Summary.Nodes, snap.Summary.Pods)
+	msg := fmt.Sprintf("Observing %d nodes, %d pods and %d deployments", snap.Summary.Nodes, snap.Summary.Pods, snap.Summary.Deployments.Total)
 	if desired.NodesOmitted > 0 {
 		msg += fmt.Sprintf("; status.nodes lists the first %d nodes by name (%d omitted)", cvv1.MaxStatusNodes, desired.NodesOmitted)
+	}
+	if desired.UnhealthyDeploymentsOmitted > 0 {
+		msg += fmt.Sprintf("; status.unhealthyDeployments lists the first %d by namespace and name (%d omitted)",
+			cvv1.MaxStatusUnhealthyDeployments, desired.UnhealthyDeploymentsOmitted)
 	}
 	meta.SetStatusCondition(&desired.Conditions, metav1.Condition{
 		Type: cvv1.ConditionReady, Status: metav1.ConditionTrue, ObservedGeneration: cv.Generation,
@@ -120,7 +125,8 @@ func (r *ClusterViewReconciler) Reconcile(ctx context.Context, req reconcile.Req
 	if !wrote && cv.Status.LastSyncTime != nil {
 		next = max(cv.Status.LastSyncTime.Add(interval).Sub(now), time.Second)
 	}
-	log.V(1).Info("reconciled", "wroteStatus", wrote, "nodes", snap.Summary.Nodes, "pods", snap.Summary.Pods, "requeueAfter", next)
+	log.V(1).Info("reconciled", "wroteStatus", wrote, "nodes", snap.Summary.Nodes, "pods", snap.Summary.Pods,
+		"deployments", snap.Summary.Deployments.Total, "requeueAfter", next)
 	return reconcile.Result{RequeueAfter: next}, nil
 }
 
@@ -183,6 +189,33 @@ func applySnapshot(st *cvv1.ClusterViewStatus, snap cluster.Snapshot) {
 		st.Nodes = append(st.Nodes, cvv1.NodeSummary{Name: n.Name, Ready: n.Ready, PodCount: int32(n.PodCount)})
 	}
 	st.NodesOmitted = int32(len(snap.Nodes) - len(listed))
+
+	d := s.Deployments
+	st.DeploymentCount = int32(d.Total)
+	st.DeploymentStatuses = cvv1.DeploymentStatusCounts{
+		Available:    int32(d.Statuses[cluster.DeploymentAvailable]),
+		Progressing:  int32(d.Statuses[cluster.DeploymentProgressing]),
+		Degraded:     int32(d.Statuses[cluster.DeploymentDegraded]),
+		Stalled:      int32(d.Statuses[cluster.DeploymentStalled]),
+		Paused:       int32(d.Statuses[cluster.DeploymentPaused]),
+		ScaledToZero: int32(d.Statuses[cluster.DeploymentScaledToZero]),
+	}
+	// snap.Deployments is sorted by namespace and name, so the first
+	// MaxStatusUnhealthyDeployments unhealthy ones are kept.
+	st.UnhealthyDeployments = nil
+	st.UnhealthyDeploymentsOmitted = 0
+	for _, dep := range snap.Deployments {
+		if !cluster.IsUnhealthyDeploymentStatus(dep.Status) {
+			continue
+		}
+		if len(st.UnhealthyDeployments) == cvv1.MaxStatusUnhealthyDeployments {
+			st.UnhealthyDeploymentsOmitted++
+			continue
+		}
+		st.UnhealthyDeployments = append(st.UnhealthyDeployments, cvv1.UnhealthyDeployment{
+			Namespace: dep.Namespace, Name: dep.Name, Status: dep.Status,
+		})
+	}
 }
 
 // clearSummary zeroes every aggregated field, leaving conditions, observedGeneration and
@@ -193,6 +226,10 @@ func clearSummary(st *cvv1.ClusterViewStatus) {
 	st.PodPhases = cvv1.PodPhaseCounts{}
 	st.Nodes = nil
 	st.NodesOmitted = 0
+	st.DeploymentCount = 0
+	st.DeploymentStatuses = cvv1.DeploymentStatusCounts{}
+	st.UnhealthyDeployments = nil
+	st.UnhealthyDeploymentsOmitted = 0
 }
 
 func (r *ClusterViewReconciler) now() time.Time {
@@ -202,10 +239,10 @@ func (r *ClusterViewReconciler) now() time.Time {
 	return time.Now()
 }
 
-// SetupWithManager wires watches. Node and Pod events are mapped to the ClusterViews they can
-// affect. The predicates pass only changes to fields the status summary reads (pod phase and
-// nodeName; node readiness and labels): if the summary starts reading another field, the
-// predicates must pass changes to it too.
+// SetupWithManager wires watches. Node, Pod and Deployment events are mapped to the ClusterViews
+// they can affect. The predicates pass only changes to what the status summary reads (pod phase
+// and nodeName; node readiness and labels; cluster.DeploymentStatus and deployment labels): if
+// the summary starts reading another field, the predicates must pass changes to it too.
 func (r *ClusterViewReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return r.setup(mgr, r)
 }
@@ -215,7 +252,8 @@ func (r *ClusterViewReconciler) setup(mgr ctrl.Manager, rec reconcile.Reconciler
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&cvv1.ClusterView{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		Watches(&corev1.Node{}, handler.EnqueueRequestsFromMapFunc(r.allViews), builder.WithPredicates(nodeSummaryChanged)).
-		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.viewsForPod), builder.WithPredicates(podSummaryChanged)).
+		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.viewsForNamespaced), builder.WithPredicates(podSummaryChanged)).
+		Watches(&appsv1.Deployment{}, handler.EnqueueRequestsFromMapFunc(r.viewsForNamespaced), builder.WithPredicates(deploymentSummaryChanged)).
 		Named("clusterview").
 		Complete(rec)
 }
@@ -224,7 +262,9 @@ func (r *ClusterViewReconciler) allViews(ctx context.Context, _ client.Object) [
 	return r.views(ctx, func(cvv1.ClusterView) bool { return true })
 }
 
-func (r *ClusterViewReconciler) viewsForPod(ctx context.Context, obj client.Object) []reconcile.Request {
+// viewsForNamespaced returns the views whose namespaces include obj's. Selectors are not
+// evaluated, so the result includes views that don't select obj, or no longer do.
+func (r *ClusterViewReconciler) viewsForNamespaced(ctx context.Context, obj client.Object) []reconcile.Request {
 	ns := obj.GetNamespace()
 	return r.views(ctx, func(cv cvv1.ClusterView) bool {
 		return len(cv.Spec.Namespaces) == 0 || slices.Contains(cv.Spec.Namespaces, ns)
@@ -266,5 +306,18 @@ var podSummaryChanged = predicate.Funcs{
 			return true
 		}
 		return o.Status.Phase != n.Status.Phase || o.Spec.NodeName != n.Spec.NodeName
+	},
+}
+
+// deploymentSummaryChanged drops updates that leave both the deployment's status value and its
+// labels as they were, such as replica counts moving within one status.
+var deploymentSummaryChanged = predicate.Funcs{
+	UpdateFunc: func(e event.UpdateEvent) bool {
+		o, ok1 := e.ObjectOld.(*appsv1.Deployment)
+		n, ok2 := e.ObjectNew.(*appsv1.Deployment)
+		if !ok1 || !ok2 {
+			return true
+		}
+		return cluster.DeploymentStatus(o) != cluster.DeploymentStatus(n) || !equality.Semantic.DeepEqual(o.Labels, n.Labels)
 	},
 }

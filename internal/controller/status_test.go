@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -183,6 +184,7 @@ func TestReconcileReportsOmittedNodes(t *testing.T) {
 func TestPredicatesFilterIrrelevantUpdates(t *testing.T) {
 	pod := clustertest.Pod("ns", "p", "n1", corev1.PodRunning, 0)
 	node := clustertest.Node("n1", true, map[string]string{"pool": "a"})
+	dep := clustertest.Deployment("ns", "d", 3, 1, map[string]string{"tier": "web"})
 	update := func(o, n client.Object) event.UpdateEvent { return event.UpdateEvent{ObjectOld: o, ObjectNew: n} }
 
 	for _, tc := range []struct {
@@ -204,6 +206,17 @@ func TestPredicatesFilterIrrelevantUpdates(t *testing.T) {
 		{"node label (selector input)", nodeSummaryChanged.Update(update(node, with(node, func(n *corev1.Node) { n.Labels["pool"] = "b" }))), true},
 		{"node create", nodeSummaryChanged.Create(event.CreateEvent{Object: node}), true},
 		{"node delete", nodeSummaryChanged.Delete(event.DeleteEvent{Object: node}), true},
+		{"deployment resync", deploymentSummaryChanged.Update(update(dep, dep)), false},
+		{"deployment replica counts", deploymentSummaryChanged.Update(update(dep, with(dep, func(d *appsv1.Deployment) {
+			d.Status.ReadyReplicas, d.Status.AvailableReplicas, d.Status.UnavailableReplicas = 2, 2, 1
+		}))), false},
+		{"deployment annotation", deploymentSummaryChanged.Update(update(dep, with(dep, func(d *appsv1.Deployment) { d.Annotations = map[string]string{"a": "b"} }))), false},
+		{"deployment becomes available", deploymentSummaryChanged.Update(update(dep, with(dep, func(d *appsv1.Deployment) { d.Status.AvailableReplicas = 3 }))), true},
+		{"deployment spec not yet observed", deploymentSummaryChanged.Update(update(dep, with(dep, func(d *appsv1.Deployment) { d.Generation++ }))), true},
+		{"deployment label changed", deploymentSummaryChanged.Update(update(dep, with(dep, func(d *appsv1.Deployment) { d.Labels["tier"] = "db" }))), true},
+		{"deployment label removed", deploymentSummaryChanged.Update(update(dep, with(dep, func(d *appsv1.Deployment) { d.Labels = nil }))), true},
+		{"deployment create", deploymentSummaryChanged.Create(event.CreateEvent{Object: dep}), true},
+		{"deployment delete", deploymentSummaryChanged.Delete(event.DeleteEvent{Object: dep}), true},
 	} {
 		if tc.got != tc.want {
 			t.Errorf("%s: passed=%v, want %v", tc.name, tc.got, tc.want)

@@ -122,6 +122,15 @@ func run() error {
 		return fmt.Errorf("indexing pods by deployment: %w", err)
 	}
 
+	// /readyz waits for the informers registered when it's called. Registering every cached type
+	// before the manager starts keeps the pod unready until all of them have synced, including
+	// when the operator isn't allowed to list one.
+	for _, obj := range []client.Object{&corev1.Node{}, &corev1.Pod{}, &appsv1.Deployment{}, &cvv1.ClusterView{}} {
+		if _, err := mgr.GetCache().GetInformer(ctx, obj); err != nil {
+			return fmt.Errorf("registering informer for %T: %w", obj, err)
+		}
+	}
+
 	if err := (&controller.ClusterViewReconciler{Client: mgr.GetClient()}).SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("setting up controller: %w", err)
 	}
