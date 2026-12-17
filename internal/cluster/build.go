@@ -16,12 +16,14 @@ import (
 	cvv1 "github.com/fayep/clusterview/api/v1alpha1"
 )
 
-// Filter selects which nodes and pods are aggregated. The zero value selects everything.
+// Filter selects which nodes, pods and deployments are aggregated. The zero value selects everything.
 type Filter struct {
-	// Namespaces limits pods to these namespaces. Empty means all.
+	// Namespaces limits pods and deployments to these namespaces. Empty means all.
 	Namespaces []string
 	// NodeSelector limits nodes. Nil means all.
 	NodeSelector labels.Selector
+	// DeploymentSelector limits deployments, in addition to Namespaces. Nil means all.
+	DeploymentSelector labels.Selector
 }
 
 // FilterFromSpec converts a ClusterView spec into a Filter.
@@ -33,6 +35,13 @@ func FilterFromSpec(spec cvv1.ClusterViewSpec) (Filter, error) {
 			return Filter{}, fmt.Errorf("invalid nodeSelector: %w", err)
 		}
 		f.NodeSelector = sel
+	}
+	if spec.DeploymentSelector != nil {
+		sel, err := metav1.LabelSelectorAsSelector(spec.DeploymentSelector)
+		if err != nil {
+			return Filter{}, fmt.Errorf("invalid deploymentSelector: %w", err)
+		}
+		f.DeploymentSelector = sel
 	}
 	return f, nil
 }
@@ -58,8 +67,8 @@ func newPhaseMap() map[string]int {
 	return m
 }
 
-// Build aggregates nodes and pods into a Snapshot. The snapshot does not list pods; use
-// Reader.NodeDetail for the pods on a node. Build never modifies nodes or pods, which may be
+// Build aggregates nodes and pods into a Snapshot, without its deployment fields (see
+// BuildDeployments). The snapshot does not list pods; use Reader.NodeDetail for the pods on a node. Build never modifies nodes or pods, which may be
 // shared with the informer cache (see Reader).
 func Build(nodes []corev1.Node, pods []corev1.Pod, f Filter, now time.Time) Snapshot {
 	snap := Snapshot{

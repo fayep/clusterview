@@ -25,6 +25,13 @@ rules:
   verbs:
   - get
 - apiGroups:
+  - apps
+  resources:
+  - deployments
+  verbs:
+  - list
+  - watch
+- apiGroups:
   - clusterview.example.com
   resources:
   - clusterviews

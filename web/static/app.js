@@ -1,9 +1,12 @@
 // ClusterView UI: plain JS, no build step. State lives in the URL hash so views are linkable:
-//   #view=<ClusterView>&node=<node>
+//   #view=<ClusterView>&tab=deployments&node=<node>&deployment=<namespace>/<name>
+// Without tab, the Nodes tab is shown. Each tab keeps its own selection.
 "use strict";
 
 const PHASES = ["Running", "Pending", "Succeeded", "Failed", "Unknown"];
-const state = { view: "", node: "", pod: null, snapshot: null, views: [], detail: null, events: null, podFilter: "" };
+// state.deployments is null until the list has loaded for the current view and tab.
+// state.detail is null or { key, item, events, eventsAt }, where key is the detailKey it was loaded for.
+const state = { view: "", tab: "nodes", node: "", deployment: "", pod: null, snapshot: null, deployments: null, views: [], detail: null, podFilter: "" };
 
 // ---------- tiny DOM helpers: text goes in via textContent; API data must never be parsed as HTML ----------
 
@@ -23,6 +26,38 @@ function h(tag, attrs, ...children) {
   return el;
 }
 const $ = (sel) => document.querySelector(sel);
+
+// rowAction returns the attributes of a table row that runs fn on click, Enter or Space. key
+// identifies the row among its siblings across redraws (see replaceKeepingFocus).
+function rowAction(key, fn) {
+  return {
+    tabindex: 0, "data-key": key, onclick: fn,
+    onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); fn(); } },
+  };
+}
+function focusRow(container, key) {
+  const row = [...container.querySelectorAll("[data-key]")].find((r) => r.dataset.key === key);
+  if (row) row.focus({ preventScroll: true });
+  return Boolean(row);
+}
+
+// replaceKeepingFocus replaces el's children. If the focus was inside el, it moves to the new
+// element with the same id (keeping a text cursor), or else to the row with the same data-key.
+function replaceKeepingFocus(el, ...children) {
+  const active = el.contains(document.activeElement) ? document.activeElement : null;
+  const id = active?.id;
+  const key = active?.closest("[data-key]")?.dataset.key;
+  const cursor = active instanceof HTMLInputElement ? [active.selectionStart, active.selectionEnd] : null;
+  el.replaceChildren(...children);
+  if (id) {
+    const next = document.getElementById(id);
+    if (!next) return;
+    next.focus({ preventScroll: true });
+    if (cursor) next.setSelectionRange(...cursor);
+  } else if (key) {
+    focusRow(el, key);
+  }
+}
 
 // ---------- copy to clipboard ----------
 
@@ -169,14 +204,16 @@ function meter(used, total, fmt, title) {
     h("div", { class: "txt" }, `${fmt(used)} / ${fmt(total)} (${p}%)`));
 }
 
-// conditionHealth interprets a node condition's status. Whether True is good or bad depends
+// conditionHealth interprets a node or deployment condition's status. Whether True is good or bad depends
 // on the condition, so it is inferred from the type name (ignoring a "domain/" prefix, as in
 // "doks.kubernetes.io/CiliumAgentReady"): readiness-style names are healthy when True,
-// pressure and problem-detector names (kubelet, node-problem-detector) are unhealthy when True.
+// pressure, failure and problem-detector names (kubelet, node-problem-detector) are unhealthy
+// when True.
 // For other names the raw status is shown without a health judgement.
-const POSITIVE_CONDITION = /(Ready|Available|Healthy)$/;
-const NEGATIVE_CONDITION = /(Pressure|Unavailable|Problem|Deadlock|ReadonlyFilesystem|^Frequent.*Restart|^Corrupt)/;
+const POSITIVE_CONDITION = /(Ready|Available|Healthy|Progressing)$/;
+const NEGATIVE_CONDITION = /(Pressure|Unavailable|Problem|Failure$|Deadlock|ReadonlyFilesystem|^Frequent.*Restart|^Corrupt)/;
 function conditionHealth(c) {
+  if (c.type === "Progressing" && c.reason === "DeploymentPaused") return { cls: "s-warn", text: "Paused" };
   if (c.status !== "True" && c.status !== "False") return { cls: "s-warn", text: "Unknown" };
   const isTrue = c.status === "True";
   const name = c.type.slice(c.type.lastIndexOf("/") + 1);
@@ -200,6 +237,27 @@ function nodeBadge(n) {
 function phaseBadge(p) {
   const cls = { Running: "s-ok", Pending: "s-warn", Succeeded: "s-info", Failed: "s-bad" }[p.phase] || "s-warn";
   return h("span", { class: `badge ${cls}` }, p.deleting ? "Terminating" : p.phase);
+}
+// Deployment statuses in display order, as defined by DeploymentStatus in internal/cluster.
+const DEPLOYMENT_STATUSES = {
+  Available: { cls: "s-ok", text: "Available" },
+  Progressing: { cls: "s-warn", text: "Progressing" },
+  Degraded: { cls: "s-bad", text: "Degraded" },
+  Stalled: { cls: "s-bad", text: "Stalled" },
+  Paused: { cls: "s-warn", text: "Paused" },
+  ScaledToZero: { cls: "s-info", text: "Scaled to zero" },
+};
+function deploymentBadge(d) {
+  const { cls, text } = DEPLOYMENT_STATUSES[d.status] || { cls: "s-warn", text: d.status };
+  return h("span", {}, h("span", { class: `badge ${cls}` }, text),
+    d.deleting ? h("span", { class: "badge s-warn", style: "margin-left:4px" }, "Terminating") : null);
+}
+const deploymentKey = (d) => `${d.namespace}/${d.name}`;
+
+// imageLabel shortens an image reference to its last path segment and, if it has a digest, the
+// digest's first 12 characters: "ghcr.io/org/app:1.2" → "app:1.2".
+function imageLabel(image) {
+  return image.slice(image.lastIndexOf("/") + 1).replace(/(@[^:]+:.{12}).+$/, "$1…");
 }
 function reasonClass(p) {
   return p.phase === "Failed" || /BackOff|Err|OOM/.test(p.reason || "") ? "s-bad" : "s-warn";
@@ -257,12 +315,17 @@ function showError(err) {
 function readHash() {
   const p = new URLSearchParams(location.hash.slice(1));
   state.view = p.get("view") || "";
+  state.tab = p.get("tab") === "deployments" ? "deployments" : "nodes";
   state.node = p.get("node") || "";
+  const deployment = p.get("deployment") || "";
+  state.deployment = /^[^/]+\/[^/]+$/.test(deployment) ? deployment : "";
 }
 function writeHash() {
   const p = new URLSearchParams();
   if (state.view) p.set("view", state.view);
+  if (state.tab !== "nodes") p.set("tab", state.tab);
   if (state.node) p.set("node", state.node);
+  if (state.deployment) p.set("deployment", state.deployment);
   const next = p.toString();
   if (location.hash.slice(1) !== next) history.replaceState(null, "", next ? `#${next}` : location.pathname);
 }
@@ -279,10 +342,26 @@ function renderViews() {
   if (v) {
     desc.push(v.spec.namespaces?.length ? `namespaces: ${v.spec.namespaces.join(", ")}` : "all namespaces");
     if (v.spec.nodeSelector) desc.push("node selector applied");
+    if (v.spec.deploymentSelector) desc.push("deployment selector applied");
     const ready = v.status.conditions?.find((c) => c.type === "Ready");
     if (ready && ready.status !== "True") desc.push(`⚠ ${ready.reason}: ${ready.message}`);
   }
   $("#view-desc").textContent = desc.join(" · ");
+}
+
+function deploymentsTile({ total, statuses }) {
+  const unhealthy = statuses.Degraded + statuses.Stalled;
+  // Statuses other than Available that occur.
+  const others = Object.keys(DEPLOYMENT_STATUSES).filter((s) => s !== "Available" && statuses[s]);
+  const describe = (names) => names.map((s) => `${statuses[s]} ${DEPLOYMENT_STATUSES[s].text.toLowerCase()}`).join(", ");
+  const bad = others.filter((s) => DEPLOYMENT_STATUSES[s].cls === "s-bad");
+  const rest = others.filter((s) => !bad.includes(s));
+  return h("div", { class: "tile" },
+    h("div", { class: "label" }, "Deployments available"),
+    h("div", { class: "value" }, `${statuses.Available} / ${total}`),
+    unhealthy ? h("div", { class: "sub s-bad" }, `${unhealthy} unhealthy (${describe(bad)})`) : null,
+    rest.length ? h("div", { class: "sub" }, describe(rest)) : null,
+    others.length ? null : h("div", { class: "sub" }, total ? "all deployments available" : "no deployments"));
 }
 
 function renderSummary() {
@@ -297,6 +376,7 @@ function renderSummary() {
       h("div", { class: "value" }, s.pods),
       s.pods ? phaseBar(s.podPhases, s.pods) : h("div", { class: "sub" }, "no pods"),
       s.unscheduledPods ? h("div", { class: "sub s-warn" }, `${s.unscheduledPods} unscheduled`) : null),
+    deploymentsTile(s.deployments),
     h("div", { class: "tile" },
       h("div", { class: "label" }, "CPU requested"),
       h("div", { class: "value" }, `${pct(s.requested.cpuMilli, s.allocatable.cpuMilli)}%`),
@@ -316,22 +396,47 @@ function renderNodes() {
     tbody.replaceChildren(h("tr", {}, h("td", { colspan: 8, class: "empty" }, "No nodes match this view.")));
     return;
   }
-  tbody.replaceChildren(...nodes.map((n) => {
-    const select = () => selectNode(n.name);
-    return h("tr", {
-      class: n.name === state.node ? "selected" : "", tabindex: 0,
-      onclick: select, onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); select(); } },
-    },
-    h("td", {}, nodeBadge(n)),
-    h("td", {}, copyable(n.name, "node name")),
-    h("td", {}, n.roles.length ? n.roles.map((r) => h("span", { class: "chip" }, r)) : h("span", { class: "muted" }, "–")),
-    h("td", {}, meter(n.requested.cpuMilli, n.allocatable.cpuMilli, fmtCPU, `capacity ${fmtCPU(n.capacity.cpuMilli)}, allocatable ${fmtCPU(n.allocatable.cpuMilli)}`)),
-    h("td", {}, meter(n.requested.memoryBytes, n.allocatable.memoryBytes, fmtBytes, `capacity ${fmtBytes(n.capacity.memoryBytes)}, allocatable ${fmtBytes(n.allocatable.memoryBytes)}`)),
-    h("td", { title: PHASES.map((p) => `${p}: ${n.podPhases[p] || 0}`).join("\n") },
-      `${n.podCount}`, n.allocatable.pods ? h("span", { class: "muted" }, ` / ${n.allocatable.pods}`) : null),
-    h("td", { class: "mono" }, n.kubeletVersion || "–"),
-    h("td", {}, age(n.createdAt)));
+  replaceKeepingFocus(tbody, ...nodes.map((n) =>
+    h("tr", { class: n.name === state.node ? "selected" : "", ...rowAction(n.name, () => select(n.name)) },
+      h("td", {}, nodeBadge(n)),
+      h("td", {}, copyable(n.name, "node name")),
+      h("td", {}, n.roles.length ? n.roles.map((r) => h("span", { class: "chip" }, r)) : h("span", { class: "muted" }, "–")),
+      h("td", {}, meter(n.requested.cpuMilli, n.allocatable.cpuMilli, fmtCPU, `capacity ${fmtCPU(n.capacity.cpuMilli)}, allocatable ${fmtCPU(n.allocatable.cpuMilli)}`)),
+      h("td", {}, meter(n.requested.memoryBytes, n.allocatable.memoryBytes, fmtBytes, `capacity ${fmtBytes(n.capacity.memoryBytes)}, allocatable ${fmtBytes(n.allocatable.memoryBytes)}`)),
+      h("td", { title: PHASES.map((p) => `${p}: ${n.podPhases[p] || 0}`).join("\n") },
+        `${n.podCount}`, n.allocatable.pods ? h("span", { class: "muted" }, ` / ${n.allocatable.pods}`) : null),
+      h("td", { class: "mono" }, n.kubeletVersion || "–"),
+      h("td", {}, age(n.createdAt)))));
+}
+
+function renderDeployments() {
+  const tbody = $("#deployments tbody");
+  const message = (text) => tbody.replaceChildren(h("tr", {}, h("td", { colspan: 7, class: "empty" }, text)));
+  if (!state.deployments) return message("Loading…");
+  if (!state.deployments.length) return message(state.view ? "No deployments match this view." : "No deployments in this cluster.");
+  replaceKeepingFocus(tbody, ...state.deployments.map((d) => {
+    const key = deploymentKey(d);
+    return h("tr", { class: key === state.deployment ? "selected" : "", ...rowAction(key, () => select(key)) },
+      h("td", {}, deploymentBadge(d)),
+      h("td", {}, copyable(d.namespace, "namespace")),
+      h("td", {}, copyable(d.name, "deployment name")),
+      h("td", {}, h("span", { class: d.availableReplicas < d.replicas ? "s-warn" : "" }, d.availableReplicas), h("span", { class: "muted" }, ` / ${d.replicas}`)),
+      h("td", {}, d.updatedReplicas),
+      h("td", { class: "mono" }, d.images.map((image) => h("div", { title: image }, imageLabel(image)))),
+      h("td", {}, age(d.createdAt)));
   }));
+}
+
+// renderTable redraws the active tab's table if its rows or selection changed since the last call.
+let renderedTableKey = "";
+function renderTable() {
+  if (!state.snapshot) return;
+  const rows = state.tab === "deployments" ? state.deployments : state.snapshot.nodes;
+  const key = JSON.stringify([state.tab, state.view, rows, selection()]);
+  if (key === renderedTableKey) return;
+  renderedTableKey = key;
+  if (state.tab === "deployments") renderDeployments();
+  else renderNodes();
 }
 
 function eventsTable(events, limit = 10) {
@@ -352,89 +457,120 @@ function eventsTable(events, limit = 10) {
       h("td", { title: e.lastSeen }, age(e.lastSeen)))))));
 }
 
-function renderNodeDetail(events) {
-  const sec = $("#node-detail");
-  const d = state.detail;
-  if (!d) { sec.hidden = true; return; }
-  sec.hidden = false;
-
+// podsSection lists a detail's pods with a filter box. Deployment pods share a namespace, so
+// they show their node instead.
+function podsSection(pods) {
+  const onNode = state.tab === "nodes";
   const q = state.podFilter.toLowerCase();
-  const pods = d.pods.filter((p) => !q || `${p.namespace}/${p.name}`.toLowerCase().includes(q));
-
-  const podRows = pods.map((p) => {
-    const open = () => openPod(p);
-    return h("tr", { tabindex: 0, onclick: open, onkeydown: (e) => { if (e.key === "Enter") open(); } },
-      h("td", {}, copyable(p.namespace, "namespace")),
+  const rows = pods.filter((p) => !q || `${p.namespace}/${p.name}`.toLowerCase().includes(q)).map((p) =>
+    h("tr", rowAction(`${p.namespace}/${p.name}`, () => openPod(p)),
+      onNode ? h("td", {}, copyable(p.namespace, "namespace")) : null,
       h("td", {}, copyable(p.name, "pod name")),
       h("td", {}, phaseBadge(p)),
       h("td", {}, p.ready),
       h("td", { class: p.restarts > 0 ? "s-warn" : "" }, p.restarts),
       h("td", { class: reasonClass(p) }, p.reason || ""),
-      h("td", {}, age(p.createdAt)));
-  });
-
-  sec.replaceChildren(
-    h("div", { class: "card-head" },
-      h("h2", {}, copyable(d.name, "node name")), nodeBadge(d),
-      h("span", { class: "spacer" }),
-      h("button", { type: "button", onclick: () => selectNode("") }, "Close")),
-
-    h("div", { class: "grid-2" },
-      h("div", {},
-        h("h3", {}, "Node"),
-        h("dl", { class: "kv" },
-          h("dt", {}, "Internal IP"), h("dd", {}, copyable(d.internalIP, "internal IP")),
-          h("dt", {}, "Kubelet"), h("dd", { class: "mono" }, d.kubeletVersion || "–"),
-          h("dt", {}, "OS image"), h("dd", {}, d.osImage || "–"),
-          h("dt", {}, "Architecture"), h("dd", {}, d.architecture || "–"),
-          h("dt", {}, "Roles"), h("dd", {}, d.roles.join(", ") || "–"),
-          h("dt", {}, "Taints"), h("dd", { class: "mono" }, d.taints?.join(", ") || "none"),
-          h("dt", {}, "Age"), h("dd", {}, age(d.createdAt))),
-        h("h3", {}, "Resources"),
-        h("table", { class: "table" },
-          h("thead", {}, h("tr", {}, h("th", {}), h("th", {}, "Capacity"), h("th", {}, "Allocatable"), h("th", {}, "Requested"))),
-          h("tbody", {},
-            h("tr", {}, h("td", {}, "CPU"), h("td", {}, fmtCPU(d.capacity.cpuMilli)), h("td", {}, fmtCPU(d.allocatable.cpuMilli)),
-              h("td", {}, meter(d.requested.cpuMilli, d.allocatable.cpuMilli, fmtCPU))),
-            h("tr", {}, h("td", {}, "Memory"), h("td", {}, fmtBytes(d.capacity.memoryBytes)), h("td", {}, fmtBytes(d.allocatable.memoryBytes)),
-              h("td", {}, meter(d.requested.memoryBytes, d.allocatable.memoryBytes, fmtBytes))),
-            h("tr", {}, h("td", {}, "Pods"), h("td", {}, d.capacity.pods || "–"), h("td", {}, d.allocatable.pods || "–"),
-              h("td", {}, d.allocatable.pods ? meter(d.podCount, d.allocatable.pods, String) : d.podCount))))),
-      h("div", {},
-        h("h3", {}, "Conditions"),
-        h("div", { class: "table-wrap" }, h("table", { class: "table" },
-          h("thead", {}, h("tr", {}, h("th", {}, "Type"), h("th", {}, "Status"), h("th", {}, "Health"), h("th", {}, "Reason"), h("th", {}, "Since"))),
-          h("tbody", {}, d.conditions.map((c) => {
-            const health = conditionHealth(c);
-            const slash = c.type.lastIndexOf("/");
-            return h("tr", { title: c.message },
-              h("td", { class: "wrap" },
-                slash >= 0 ? h("div", { class: "muted small" }, breakable(c.type.slice(0, slash + 1))) : null,
-                breakable(c.type.slice(slash + 1))),
-              h("td", { class: "mono" }, c.status),
-              h("td", {}, h("span", { class: `badge ${health.cls}` }, health.text)),
-              h("td", { class: "wrap" }, breakable(c.reason || "")),
-              h("td", {}, age(c.lastTransitionTime)));
-          })))))),
-
-    h("h3", {}, `Pods (${d.pods.length})`),
+      onNode ? null : h("td", {}, p.nodeName ? copyable(p.nodeName, "node name") : h("span", { class: "muted" }, "unscheduled")),
+      h("td", {}, age(p.createdAt))));
+  const headers = [onNode && "Namespace", "Name", "Phase", "Ready", "Restarts", "Reason", !onNode && "Node", "Age"].filter(Boolean);
+  return [
+    h("h3", {}, `Pods (${pods.length})`),
     h("div", { class: "toolbar" },
       h("input", {
-        type: "search", placeholder: "Filter pods…", value: state.podFilter, "aria-label": "Filter pods",
-        oninput: (e) => { state.podFilter = e.target.value; renderNodeDetail(state.events?.items); restoreFocus("#pod-filter"); }, id: "pod-filter",
+        type: "search", placeholder: "Filter pods…", value: state.podFilter, "aria-label": "Filter pods", id: "pod-filter",
+        oninput: (e) => { state.podFilter = e.target.value; renderDetail(); },
       })),
     h("div", { class: "table-wrap" },
       h("table", { class: "table clickable" },
-        h("thead", {}, h("tr", {}, ["Namespace", "Name", "Phase", "Ready", "Restarts", "Reason", "Age"].map((t) => h("th", {}, t)))),
-        h("tbody", {}, podRows.length ? podRows : h("tr", {}, h("td", { colspan: 7, class: "empty" }, "No pods."))))),
-
-    h("h3", {}, "Node events"),
-    events ? eventsTable(events) : h("div", { class: "muted" }, "Loading…"));
+        h("thead", {}, h("tr", {}, headers.map((t) => h("th", {}, t)))),
+        h("tbody", {}, rows.length ? rows : h("tr", {}, h("td", { colspan: headers.length, class: "empty" }, pods.length ? "No pods match the filter." : "No pods."))))),
+  ];
 }
 
-function restoreFocus(sel) {
-  const el = $(sel);
-  if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
+function conditionsSection(conditions) {
+  return [
+    h("h3", {}, "Conditions"),
+    h("div", { class: "table-wrap" }, h("table", { class: "table" },
+      h("thead", {}, h("tr", {}, h("th", {}, "Type"), h("th", {}, "Status"), h("th", {}, "Health"), h("th", {}, "Reason"), h("th", {}, "Since"))),
+      h("tbody", {}, conditions.length ? conditions.map((c) => {
+        const health = conditionHealth(c);
+        const slash = c.type.lastIndexOf("/");
+        return h("tr", { title: c.message },
+          h("td", { class: "wrap" },
+            slash >= 0 ? h("div", { class: "muted small" }, breakable(c.type.slice(0, slash + 1))) : null,
+            breakable(c.type.slice(slash + 1))),
+          h("td", { class: "mono" }, c.status),
+          h("td", {}, h("span", { class: `badge ${health.cls}` }, health.text)),
+          h("td", { class: "wrap" }, breakable(c.reason || ""),
+            health.cls === "s-bad" && c.message ? h("div", { class: "muted small" }, c.message) : null),
+          h("td", {}, age(c.lastTransitionTime)));
+      }) : h("tr", {}, h("td", { colspan: 5, class: "empty" }, "No conditions reported."))))),
+  ];
+}
+
+function nodeFacts(d) {
+  return [
+    h("h3", {}, "Node"),
+    h("dl", { class: "kv" },
+      h("dt", {}, "Internal IP"), h("dd", {}, copyable(d.internalIP, "internal IP")),
+      h("dt", {}, "Kubelet"), h("dd", { class: "mono" }, d.kubeletVersion || "–"),
+      h("dt", {}, "OS image"), h("dd", {}, d.osImage || "–"),
+      h("dt", {}, "Architecture"), h("dd", {}, d.architecture || "–"),
+      h("dt", {}, "Roles"), h("dd", {}, d.roles.join(", ") || "–"),
+      h("dt", {}, "Taints"), h("dd", { class: "mono" }, d.taints?.join(", ") || "none"),
+      h("dt", {}, "Age"), h("dd", {}, age(d.createdAt))),
+    h("h3", {}, "Resources"),
+    h("div", { class: "table-wrap" }, h("table", { class: "table" },
+      h("thead", {}, h("tr", {}, h("th", {}), h("th", {}, "Capacity"), h("th", {}, "Allocatable"), h("th", {}, "Requested"))),
+      h("tbody", {},
+        h("tr", {}, h("td", {}, "CPU"), h("td", {}, fmtCPU(d.capacity.cpuMilli)), h("td", {}, fmtCPU(d.allocatable.cpuMilli)),
+          h("td", {}, meter(d.requested.cpuMilli, d.allocatable.cpuMilli, fmtCPU))),
+        h("tr", {}, h("td", {}, "Memory"), h("td", {}, fmtBytes(d.capacity.memoryBytes)), h("td", {}, fmtBytes(d.allocatable.memoryBytes)),
+          h("td", {}, meter(d.requested.memoryBytes, d.allocatable.memoryBytes, fmtBytes))),
+        h("tr", {}, h("td", {}, "Pods"), h("td", {}, d.capacity.pods || "–"), h("td", {}, d.allocatable.pods || "–"),
+          h("td", {}, d.allocatable.pods ? meter(d.podCount, d.allocatable.pods, String) : d.podCount))))),
+  ];
+}
+
+function deploymentFacts(d) {
+  const count = (n) => h("dd", { class: n < d.replicas ? "s-warn" : "" }, n);
+  return [
+    h("h3", {}, "Replicas"),
+    h("dl", { class: "kv" },
+      h("dt", {}, "Wanted"), h("dd", {}, d.replicas),
+      h("dt", {}, "Updated"), count(d.updatedReplicas),
+      h("dt", {}, "Ready"), count(d.readyReplicas),
+      h("dt", {}, "Available"), count(d.availableReplicas)),
+    h("h3", {}, "Deployment"),
+    h("dl", { class: "kv" },
+      h("dt", {}, "Strategy"), h("dd", {}, d.strategy || "–"),
+      h("dt", {}, "Images"), h("dd", {}, d.images.length ? d.images.map((image) => h("div", {}, copyable(image, "image"))) : "–"),
+      h("dt", {}, "Age"), h("dd", {}, age(d.createdAt))),
+  ];
+}
+
+// renderDetail draws state.detail, which always belongs to the active tab, or hides the panel.
+function renderDetail() {
+  const sec = $("#detail");
+  if (!state.detail) { sec.hidden = true; sec.replaceChildren(); return; }
+  sec.hidden = false;
+  const { item: d, events } = state.detail;
+  const isNode = state.tab === "nodes";
+
+  replaceKeepingFocus(sec,
+    h("div", { class: "card-head" },
+      isNode
+        ? h("h2", {}, copyable(d.name, "node name"))
+        : h("h2", {}, copyable(d.namespace, "namespace", "mono muted"), h("span", { class: "muted" }, " / "), copyable(d.name, "deployment name")),
+      isNode ? nodeBadge(d) : deploymentBadge(d),
+      h("span", { class: "spacer" }),
+      h("button", { type: "button", id: "detail-close", onclick: closeDetail }, "Close")),
+    h("div", { class: "grid-2" },
+      h("div", {}, isNode ? nodeFacts(d) : deploymentFacts(d)),
+      h("div", {}, conditionsSection(d.conditions))),
+    ...podsSection(d.pods),
+    h("h3", {}, isNode ? "Node events" : "Deployment events"),
+    eventsTable(events));
 }
 
 // ---------- pod dialog: details, events, logs ----------
@@ -455,7 +591,7 @@ function openPod(p) {
   const follow = h("input", { type: "checkbox", id: "log-follow" });
   const previous = h("input", { type: "checkbox", id: "log-prev" });
   const out = h("pre", { class: "logs", "aria-live": "polite" }, "");
-  const notice = h("div", { class: "banner notice", hidden: true }, "This pod no longer exists (it was deleted or replaced). Its last known state is shown.");
+  const notice = h("div", { class: "banner notice", hidden: true });
   const summaryBox = h("div", {});
   const eventsBox = h("div", {}, h("div", { class: "muted" }, "Loading…"));
 
@@ -464,9 +600,10 @@ function openPod(p) {
   [containerSel, tailSel, follow, previous].forEach((el) => el.addEventListener("change", load));
 
   let shown = "";
-  const update = (pod) => {
+  // update shows pod's current state or, if pod is undefined, why its last known state is kept.
+  const update = (pod, gone = "This pod no longer exists (it was deleted or replaced). Its last known state is shown.") => {
     notice.hidden = Boolean(pod);
-    if (!pod) return;
+    if (!pod) { notice.textContent = gone; return; }
     const key = JSON.stringify(pod);
     if (key === shown) return;
     shown = key;
@@ -525,10 +662,11 @@ function openPod(p) {
   refreshEvents(true);
 }
 
-// updateOpenPod brings the open pod dialog up to date with the latest node detail.
+// updateOpenPod brings the open pod dialog up to date with the latest detail, which must be of
+// the node or deployment the dialog was opened from (navigating elsewhere closes the dialog).
 function updateOpenPod() {
   if (!podView) return;
-  const pod = state.detail?.pods.find((x) => x.namespace === podView.namespace && x.name === podView.name);
+  const pod = state.detail.item.pods.find((x) => x.namespace === podView.namespace && x.name === podView.name);
   podView.update(pod);
   podView.refreshEvents(false);
 }
@@ -569,81 +707,132 @@ $("#pod-close").addEventListener("click", () => $("#pod-dialog").close());
 $("#pod-dialog").addEventListener("close", () => {
   if (logAbort) logAbort.abort();
   reloadLogs = null;
+  // The browser restores focus to the row that opened the dialog, unless it was redrawn since:
+  // then the focus is nowhere or still in the closed dialog.
+  const active = document.activeElement;
+  if (podView && (!active || active === document.body || $("#pod-dialog").contains(active))) {
+    focusRow($("#detail"), `${podView.namespace}/${podView.name}`);
+  }
   podView = null;
   state.pod = null;
 });
 
 // ---------- data loading ----------
 
-let renderedNodesKey = "";
-async function refresh() {
-  try {
-    const [views, snapshot] = await Promise.all([api("/api/views"), api(`/api/cluster${viewQS()}`)]);
-    state.views = views;
-    state.snapshot = snapshot;
-    renderViews();
-    renderSummary();
-    const nodesKey = JSON.stringify([snapshot.nodes, state.node]);
-    if (nodesKey !== renderedNodesKey) {
-      renderedNodesKey = nodesKey;
-      renderNodes();
-    }
-    if (state.node) await loadNode(false);
-    showError(null);
-  } catch (err) {
-    showError(err);
-  }
-}
+// selection is the active tab's selected node name or deployment "<namespace>/<name>", or "".
+const selection = () => (state.tab === "deployments" ? state.deployment : state.node);
+const detailKey = () => `${state.tab}/${selection()}`;
 
-// Node detail and node events load together; events are cached per node so a live refresh
-// (which re-fetches only the pod list) never blanks them.
-let nodeSeq = 0;
-let renderedNodeKey = "";
-const NODE_EVENTS_REFRESH_MS = 15000;
-async function loadNode(withEvents) {
-  if (!state.node) { state.detail = null; renderNodeDetail(null); return; }
-  const node = state.node;
-  const seq = ++nodeSeq;
-  try {
-    const cached = state.events?.node === node ? state.events : null;
-    const reuse = !withEvents && cached && Date.now() - cached.at < NODE_EVENTS_REFRESH_MS;
-    const [detail, events] = await Promise.all([
-      api(`/api/nodes/${encodeURIComponent(node)}${viewQS()}`),
-      reuse ? Promise.resolve(cached.items) : api(`/api/nodes/${encodeURIComponent(node)}/events`).catch(() => cached?.items || []),
-    ]);
-    if (seq !== nodeSeq || node !== state.node) return; // a newer load superseded this one
-    state.detail = detail;
-    state.events = { node, items: events, at: reuse ? cached.at : Date.now() };
-    // Redraw only when something changed, so periodic refreshes keep selections, focus and
-    // copy-button feedback intact.
-    const key = JSON.stringify([detail, events]);
-    if (withEvents || key !== renderedNodeKey) {
-      renderedNodeKey = key;
-      renderNodeDetail(events);
-    }
-    updateOpenPod();
-  } catch (err) {
-    if (seq !== nodeSeq) return;
-    if (err.status !== 404) {
-      showError(err); // keep the selection: the server may be restarting
-      return;
-    }
-    // The node was deleted or is outside the selected view.
-    state.node = "";
-    state.detail = null;
-    writeHash();
-    renderNodeDetail(null);
-    renderNodes();
-    showError(err);
-  }
-}
-
-function selectNode(name) {
-  state.node = state.node === name ? "" : name;
+function setSelection(key) {
+  if (state.tab === "deployments") state.deployment = key;
+  else state.node = key;
   state.podFilter = "";
   writeHash();
-  renderNodes();
-  loadNode(true).then(() => { if (state.node) $("#node-detail").scrollIntoView({ behavior: "smooth", block: "start" }); });
+}
+
+// refresh loads what the active tab shows and redraws what changed. Responses are dropped if the
+// view or tab changed meanwhile, or if a refresh started later has already been shown.
+let refreshSeq = 0;
+let shownRefresh = 0;
+async function refresh() {
+  const { view, tab } = state;
+  const seq = ++refreshSeq;
+  const stale = () => seq < shownRefresh || view !== state.view || tab !== state.tab;
+  try {
+    const [views, snapshot, deployments] = await Promise.all([
+      api("/api/views"),
+      api(`/api/cluster${viewQS()}`),
+      tab === "deployments" ? api(`/api/deployments${viewQS()}`) : null,
+    ]);
+    if (stale()) return;
+    shownRefresh = seq;
+    state.views = views;
+    state.snapshot = snapshot;
+    state.deployments = deployments;
+    renderViews();
+    renderSummary();
+    renderTable();
+    if (selection()) await loadDetail(false);
+    else showError(null);
+  } catch (err) {
+    if (!stale()) showError(err);
+  }
+}
+
+const detailPath = () => (state.tab === "deployments"
+  ? `/api/namespaces/${state.deployment.split("/").map(encodeURIComponent).join("/deployments/")}`
+  : `/api/nodes/${encodeURIComponent(state.node)}`);
+
+// loadDetail loads the active tab's selection and shows the outcome, including in the error
+// banner. The item and its events load together; events are cached per item so a live refresh
+// (which re-fetches only the item) never blanks them. Responses are dropped if the view, tab or
+// selection changed meanwhile, or if a load started later has already been shown.
+let detailSeq = 0;
+let shownDetail = 0;
+let renderedDetailKey = "";
+const DETAIL_EVENTS_REFRESH_MS = 15000;
+async function loadDetail(withEvents) {
+  if (!selection()) { clearDetail(); return; }
+  const { view } = state;
+  const key = detailKey();
+  const seq = ++detailSeq;
+  const stale = () => seq < shownDetail || view !== state.view || key !== detailKey();
+  try {
+    const cached = state.detail?.key === key ? state.detail : null;
+    const reuse = !withEvents && cached && Date.now() - cached.eventsAt < DETAIL_EVENTS_REFRESH_MS;
+    const [item, events] = await Promise.all([
+      api(`${detailPath()}${viewQS()}`),
+      reuse ? cached.events : api(`${detailPath()}/events`).catch(() => cached?.events || []),
+    ]);
+    if (stale()) return;
+    shownDetail = seq;
+    state.detail = { key, item, events, eventsAt: reuse ? cached.eventsAt : Date.now() };
+    // Redraw only when something changed, so periodic refreshes keep selections, focus and
+    // copy-button feedback intact.
+    const rendered = JSON.stringify([key, item, events]);
+    if (rendered !== renderedDetailKey) {
+      renderedDetailKey = rendered;
+      renderDetail();
+    }
+    updateOpenPod();
+    showError(null);
+  } catch (err) {
+    if (stale()) return;
+    showError(err);
+    if (err.status !== 404) {
+      // Keep the selection: the server may be restarting. Don't keep showing another item.
+      if (state.detail?.key !== key) clearDetail();
+      return;
+    }
+    // The item was deleted or is outside the selected view.
+    const kind = state.tab === "deployments" ? "deployment" : "node";
+    setSelection("");
+    clearDetail();
+    renderTable();
+    podView?.update(undefined, `This pod is no longer updated: its ${kind} was deleted or left the selected view. Its last known state is shown.`);
+  }
+}
+
+function clearDetail() {
+  state.detail = null;
+  renderedDetailKey = "";
+  renderDetail();
+}
+
+// select shows the detail of a row of the active tab's table, or closes it if already selected.
+function select(key) {
+  setSelection(selection() === key ? "" : key);
+  renderTable();
+  const selected = detailKey();
+  loadDetail(true).then(() => {
+    if (selection() && state.detail?.key === selected) $("#detail").scrollIntoView({ behavior: "smooth", block: "start" });
+  });
+}
+
+function closeDetail() {
+  const key = selection();
+  select(key);
+  focusRow($(`#${state.tab}`), key);
 }
 
 $("#view").addEventListener("change", (e) => {
@@ -651,6 +840,53 @@ $("#view").addEventListener("change", (e) => {
   writeHash();
   refresh();
 });
+
+// ---------- tabs ----------
+
+const TABS = ["nodes", "deployments"];
+
+function renderTabs() {
+  for (const t of TABS) {
+    const active = t === state.tab;
+    const btn = $(`#tab-${t}`);
+    btn.setAttribute("aria-selected", String(active));
+    btn.tabIndex = active ? 0 : -1;
+    $(`#panel-${t}`).hidden = !active;
+  }
+}
+
+// showTab draws the active tab after state.tab or the selections changed, dropping what was
+// loaded for the previous ones, and loads its data.
+function showTab() {
+  state.deployments = null;
+  state.podFilter = "";
+  clearDetail();
+  renderTabs();
+  renderTable();
+  refresh();
+}
+
+function switchTab(tab) {
+  if (tab === state.tab) return;
+  state.tab = tab;
+  writeHash();
+  showTab();
+}
+
+for (const t of TABS) {
+  $(`#tab-${t}`).addEventListener("click", () => switchTab(t));
+  $(`#tab-${t}`).addEventListener("keydown", (e) => {
+    const i = TABS.indexOf(t);
+    const next = {
+      ArrowLeft: TABS[(i + TABS.length - 1) % TABS.length], ArrowRight: TABS[(i + 1) % TABS.length],
+      Home: TABS[0], End: TABS[TABS.length - 1],
+    }[e.key];
+    if (!next) return;
+    e.preventDefault();
+    switchTab(next);
+    $(`#tab-${next}`).focus();
+  });
+}
 
 // ---------- live updates (SSE) with polling fallback ----------
 
@@ -709,13 +945,19 @@ function connectLive() {
   };
 }
 // Refreshes every 15s even while the live stream is connected: change notifications only cover
-// Nodes, Pods and ClusterViews, so events would otherwise go stale on a quiet cluster.
+// Nodes, Pods, Deployments and ClusterViews, so events would otherwise go stale on a quiet cluster.
 setInterval(refresh, 15000);
 
-window.addEventListener("hashchange", () => { readHash(); refresh(); });
+window.addEventListener("hashchange", () => {
+  const before = `${state.view} ${detailKey()}`;
+  readHash();
+  if (before === `${state.view} ${detailKey()}`) return;
+  $("#pod-dialog").close(); // its pod may not be part of what is shown now
+  showTab();
+});
 
 checkBuild().catch(() => {});
 
 readHash();
-refresh();
+showTab();
 connectLive();

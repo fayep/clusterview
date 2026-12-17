@@ -4,13 +4,16 @@ import (
 	"fmt"
 	"reflect"
 	"regexp"
+	"sort"
 	"testing"
 	"time"
 
 	"gopkg.in/inf.v0"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 )
 
 // FuzzBuild generates a small cluster from fuzz input and checks invariants of the aggregation
@@ -19,7 +22,10 @@ import (
 //   - per-node pod counts + unscheduled pods == total pods, and phase counts add up,
 //   - ready + not-ready nodes == nodes,
 //   - the namespace filter never changes node requests,
-//   - converted pods have a well-formed "ready/total" and non-negative restarts.
+//   - converted pods have a well-formed "ready/total" and non-negative restarts,
+//   - the deployment total equals the sum of the status counts, with no unknown status,
+//   - deployments are sorted, pass the filter, and don't change when trimmed,
+//   - a pod's deployment index value doesn't change when trimmed.
 //
 // Run: go test ./internal/cluster -run '^$' -fuzz FuzzBuild -fuzztime 30s
 func FuzzBuild(f *testing.F) {
@@ -29,6 +35,15 @@ func FuzzBuild(f *testing.F) {
 	f.Add([]byte{1, 1, 1, 1}, "100m", "64Mi", "0")
 	f.Add([]byte{}, "", "-1", "1.5")
 	f.Add([]byte{0, 0, 0}, "65536", "65535999m", "1Pi")
+	// One node, no pods, then deployments with extreme counts. The strings become reasons,
+	// labels and hashes there.
+	for _, tail := range []string{
+		"\x05\x01\x01\x01\xff\xff\xff\xff\x7f\xff\xff\xff\x80\x00\x00\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09",
+		"\x05the quick brown fox jumps over the lazy dog, 0123456789 times, and then pauses its rollout for a while",
+		"\x04\x01\x01\x01\x01\x01\x01\x00\x03\x01\x01\x01\x00\x03\x00\x03\x00\x03\x00\x02\x00\x00\x01\x00\x00\x01\x00\x00\x00\x00",
+	} {
+		f.Add([]byte("\x00\x00\x01\x00\x00\x01\x00\x00\x00"+tail), "NewReplicaSetAvailable", "ProgressDeadlineExceeded", "web")
+	}
 
 	f.Fuzz(func(t *testing.T, data []byte, q0, q1, q2 string) {
 		quantities := []string{q0, q1, q2}
@@ -76,7 +91,63 @@ func FuzzBuild(f *testing.F) {
 				t.Fatalf("negative restarts %d", p.Restarts)
 			}
 		}
+
+		in.own(pods, quantities)
+		for i := range pods {
+			if full, trimmed := IndexPodDeployment(&pods[i]), IndexPodDeployment(trimPod(t, &pods[i])); !reflect.DeepEqual(full, trimmed) {
+				t.Fatalf("IndexPodDeployment differs on a trimmed pod: %q vs %q", full, trimmed)
+			}
+		}
+		deps := in.deployments(quantities)
+		for _, filter := range []Filter{
+			{},
+			{Namespaces: []string{"ns-0"}},
+			{DeploymentSelector: labels.SelectorFromSet(labels.Set{"app": q0})},
+			{Namespaces: []string{"ns-1"}, DeploymentSelector: labels.SelectorFromSet(labels.Set{"app": q1})},
+		} {
+			checkDeployments(t, deps, filter)
+		}
 	})
+}
+
+func checkDeployments(t *testing.T, deps []appsv1.Deployment, f Filter) {
+	t.Helper()
+	before := (&appsv1.DeploymentList{Items: deps}).DeepCopy().Items
+	tDeps := make([]appsv1.Deployment, len(deps))
+	matching := 0
+	for i := range deps {
+		tDeps[i] = *trimDeployment(t, &deps[i])
+		if f.MatchesDeployment(&deps[i]) {
+			matching++
+		}
+	}
+	out, sum := BuildDeployments(deps, f)
+	if !reflect.DeepEqual(before, deps) {
+		t.Fatal("BuildDeployments modified its input")
+	}
+	if len(out) != matching || sum.Total != matching || phaseTotal(sum.Statuses) != sum.Total {
+		t.Fatalf("%d of %d deployments match, but %d returned and summary is %+v", matching, len(deps), len(out), sum)
+	}
+	if len(sum.Statuses) != len(allDeploymentStatuses) {
+		t.Fatalf("unexpected status keys: %v", sum.Statuses)
+	}
+	if !sort.SliceIsSorted(out, func(i, j int) bool {
+		return out[i].Namespace < out[j].Namespace || out[i].Namespace == out[j].Namespace && out[i].Name < out[j].Name
+	}) {
+		t.Fatalf("deployments not sorted: %+v", out)
+	}
+	for _, d := range out {
+		if !f.MatchesNamespace(d.Namespace) {
+			t.Fatalf("deployment %s/%s outside namespaces %v", d.Namespace, d.Name, f.Namespaces)
+		}
+		if d.Images == nil || d.Conditions == nil {
+			t.Fatalf("nil slice in %+v", d)
+		}
+	}
+	tOut, tSum := BuildDeployments(tDeps, f)
+	if !reflect.DeepEqual(out, tOut) || !reflect.DeepEqual(sum, tSum) {
+		t.Fatalf("BuildDeployments differs on trimmed objects:\n full:    %+v %+v\n trimmed: %+v %+v", out, sum, tOut, tSum)
+	}
 }
 
 func checkSnapshot(t *testing.T, s Snapshot) {
@@ -142,6 +213,19 @@ func (in *fuzzInput) byte() byte {
 	b := in.data[in.pos]
 	in.pos++
 	return b
+}
+
+// int32 covers the full range, including negative values.
+func (in *fuzzInput) int32() int32 {
+	return int32(in.byte())<<24 | int32(in.byte())<<16 | int32(in.byte())<<8 | int32(in.byte())
+}
+
+// replicas returns a small count half of the time, so that counts are often equal.
+func (in *fuzzInput) replicas() int32 {
+	if in.pick(2) == 0 {
+		return int32(in.pick(4))
+	}
+	return in.int32()
 }
 
 func (in *fuzzInput) pick(n int) int { return int(in.byte()) % n }
@@ -213,7 +297,7 @@ func (in *fuzzInput) cluster(qs []string) ([]corev1.Node, []corev1.Pod) {
 			p.Spec.Containers = append(p.Spec.Containers, corev1.Container{
 				Name: name, Resources: corev1.ResourceRequirements{Requests: in.quantity(qs)},
 			})
-			restarts := int32(in.byte())<<24 | int32(in.byte())<<16 | int32(in.byte())<<8 | int32(in.byte())
+			restarts := in.int32()
 			p.Status.ContainerStatuses = append(p.Status.ContainerStatuses, corev1.ContainerStatus{
 				Name: name, Ready: in.byte()%2 == 0, RestartCount: restarts,
 			})
@@ -226,4 +310,64 @@ func (in *fuzzInput) cluster(qs []string) ([]corev1.Node, []corev1.Pod) {
 		}
 	}
 	return nodes, pods
+}
+
+// own gives pods arbitrary owners and pod-template-hash labels built from strs.
+func (in *fuzzInput) own(pods []corev1.Pod, strs []string) {
+	for i := range pods {
+		p := &pods[i]
+		hash := strs[in.pick(len(strs))]
+		if in.pick(4) != 0 {
+			p.Labels = map[string]string{appsv1.DefaultDeploymentUniqueLabelKey: hash, "app": "x"}
+		}
+		for range in.pick(3) {
+			controller := in.pick(2) == 0
+			p.OwnerReferences = append(p.OwnerReferences, metav1.OwnerReference{
+				APIVersion: []string{"apps/v1", "apps/", "batch/v1", "v1", ""}[in.pick(5)],
+				Kind:       []string{"ReplicaSet", "StatefulSet", "Job", ""}[in.pick(4)],
+				Name:       []string{"web-" + hash, hash, "-" + hash, strs[in.pick(len(strs))]}[in.pick(4)],
+				Controller: &controller,
+			})
+		}
+	}
+}
+
+// deployments generates deployments whose counts, generations and conditions need not be
+// consistent with each other. Names are unique.
+func (in *fuzzInput) deployments(strs []string) []appsv1.Deployment {
+	str := func() string { return strs[in.pick(len(strs))] }
+	deps := make([]appsv1.Deployment, in.pick(6))
+	for i := range deps {
+		d := &deps[i]
+		d.ObjectMeta = metav1.ObjectMeta{
+			Namespace: fmt.Sprintf("ns-%d", in.pick(2)), Name: fmt.Sprintf("dep-%d-%d", in.byte(), i), Generation: int64(in.pick(3)),
+			Annotations: map[string]string{corev1.LastAppliedConfigAnnotation: str()},
+		}
+		if in.pick(3) != 0 {
+			d.Labels = map[string]string{"app": str()}
+		}
+		if in.pick(4) != 0 {
+			d.Spec.Replicas = ptr(in.replicas())
+		}
+		d.Spec.Paused = in.pick(3) == 0
+		d.Spec.Strategy.Type = appsv1.DeploymentStrategyType(str())
+		d.Status = appsv1.DeploymentStatus{
+			ObservedGeneration: int64(in.pick(3)), Replicas: in.replicas(), UpdatedReplicas: in.replicas(),
+			ReadyReplicas: in.replicas(), AvailableReplicas: in.replicas(), UnavailableReplicas: in.replicas(),
+		}
+		for c := range in.pick(3) {
+			d.Spec.Template.Spec.Containers = append(d.Spec.Template.Spec.Containers, corev1.Container{
+				Name: fmt.Sprintf("c%d", c), Image: str(), Env: []corev1.EnvVar{{Name: "X", Value: str()}},
+			})
+		}
+		// Condition types may repeat or be unknown.
+		for range in.pick(4) {
+			d.Status.Conditions = append(d.Status.Conditions, appsv1.DeploymentCondition{
+				Type:   []appsv1.DeploymentConditionType{appsv1.DeploymentProgressing, appsv1.DeploymentAvailable, appsv1.DeploymentReplicaFailure, "Other"}[in.pick(4)],
+				Status: []corev1.ConditionStatus{corev1.ConditionTrue, corev1.ConditionFalse, corev1.ConditionUnknown, ""}[in.pick(4)],
+				Reason: []string{reasonNewReplicaSetAvailable, "ProgressDeadlineExceeded", str()}[in.pick(3)], Message: str(),
+			})
+		}
+	}
+	return deps
 }

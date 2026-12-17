@@ -5,11 +5,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -17,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
@@ -24,6 +27,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	cvv1 "github.com/fayep/clusterview/api/v1alpha1"
+	"github.com/fayep/clusterview/internal/cluster"
 	"github.com/fayep/clusterview/internal/cluster/clustertest"
 )
 
@@ -92,7 +96,15 @@ func runMain(m *testing.M) int {
 		return 1
 	}
 
-	mgr, err := ctrl.NewManager(cfg, ctrl.Options{Scheme: scheme, Metrics: metricsserver.Options{BindAddress: "0"}})
+	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
+		Scheme: scheme, Metrics: metricsserver.Options{BindAddress: "0"},
+		// The same trimming as cmd/main.go, so the controller sees only the fields it gets in production.
+		Cache: cache.Options{ByObject: map[client.Object]cache.ByObject{
+			&corev1.Pod{}:        {Transform: cluster.TrimPod},
+			&corev1.Node{}:       {Transform: cluster.TrimNode},
+			&appsv1.Deployment{}: {Transform: cluster.TrimDeployment},
+		}},
+	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
@@ -398,5 +410,126 @@ func TestEnvtestReconcileQuiescence(t *testing.T) {
 			return fmt.Errorf("running=%d reconciles=%d err=%w", st.PodPhases.Running, reconciles.get("quiet"), err)
 		}
 		return nil
+	})
+}
+
+// createDeployment creates d and then sets its status, which nothing else does in envtest.
+func createDeployment(ctx context.Context, t *testing.T, d *appsv1.Deployment) {
+	t.Helper()
+	status := d.Status
+	if err := k8sClient.Create(ctx, d); err != nil {
+		t.Fatal(err)
+	}
+	setDeploymentStatus(ctx, t, d, status)
+	t.Cleanup(func() { _ = k8sClient.Delete(context.Background(), d) })
+}
+
+// setDeploymentStatus writes status to d as observed for d's current generation.
+func setDeploymentStatus(ctx context.Context, t *testing.T, d *appsv1.Deployment, status appsv1.DeploymentStatus) {
+	t.Helper()
+	status.ObservedGeneration = d.Generation
+	d.Status = status
+	if err := k8sClient.Status().Update(ctx, d); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestEnvtestDeploymentWatch verifies that Deployment events alone update status, and that
+// replica counts moving within one status don't reconcile. refreshInterval is 1h, so nothing
+// here can be explained by the resync.
+func TestEnvtestDeploymentWatch(t *testing.T) {
+	requireEnvtest(t)
+	ctx := context.Background()
+	const view = "deployments"
+	createNamespace(ctx, t, "deploy-a")
+	createNamespace(ctx, t, "deploy-b")
+	createView(ctx, t, view, cvv1.ClusterViewSpec{
+		Namespaces:         []string{"deploy-a"},
+		DeploymentSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"tier": "web"}},
+		RefreshInterval:    &metav1.Duration{Duration: time.Hour},
+	})
+
+	// waitFor waits for the view to report exactly these deployment fields.
+	waitFor := func(t *testing.T, count int32, statuses cvv1.DeploymentStatusCounts, unhealthy ...cvv1.UnhealthyDeployment) {
+		t.Helper()
+		eventually(t, func() error {
+			st, err := viewStatus(ctx, view)
+			if err != nil {
+				return err
+			}
+			if !meta.IsStatusConditionTrue(st.Conditions, cvv1.ConditionReady) || st.DeploymentCount != count ||
+				st.DeploymentStatuses != statuses || !slices.Equal(st.UnhealthyDeployments, unhealthy) {
+				return fmt.Errorf("count=%d statuses=%+v unhealthy=%+v conditions=%+v",
+					st.DeploymentCount, st.DeploymentStatuses, st.UnhealthyDeployments, st.Conditions)
+			}
+			return nil
+		})
+	}
+	// assertQuiet checks that change causes no reconcile of the view.
+	assertQuiet := func(t *testing.T, what string, change func()) {
+		t.Helper()
+		time.Sleep(2 * time.Second) // let earlier events settle
+		settled := reconciles.get(view)
+		change()
+		time.Sleep(3 * time.Second)
+		if got := reconciles.get(view); got != settled {
+			t.Errorf("%s triggered %d reconcile(s)", what, got-settled)
+		}
+	}
+	waitFor(t, 0, cvv1.DeploymentStatusCounts{})
+
+	web := clustertest.Deployment("deploy-a", "web", 3, 3, map[string]string{"tier": "web"})
+	// Each subtest continues from the state the previous one left.
+	t.Run("creation", func(t *testing.T) {
+		createDeployment(ctx, t, clustertest.Deployment("deploy-a", "db", 1, 0, map[string]string{"tier": "db"}))
+		if err := k8sClient.Create(ctx, web); err != nil {
+			t.Fatal(err)
+		}
+		// Its spec hasn't been observed by a deployment controller yet.
+		waitFor(t, 1, cvv1.DeploymentStatusCounts{Progressing: 1})
+	})
+
+	t.Run("status change", func(t *testing.T) {
+		setDeploymentStatus(ctx, t, web, clustertest.Deployment("", "", 3, 3, nil).Status)
+		waitFor(t, 1, cvv1.DeploymentStatusCounts{Available: 1})
+		setDeploymentStatus(ctx, t, web, clustertest.Deployment("", "", 3, 1, nil).Status)
+		waitFor(t, 1, cvv1.DeploymentStatusCounts{Degraded: 1},
+			cvv1.UnhealthyDeployment{Namespace: "deploy-a", Name: "web", Status: cluster.DeploymentDegraded})
+	})
+
+	t.Run("replica count churn", func(t *testing.T) {
+		assertQuiet(t, "replica counts changing while Degraded", func() {
+			for _, available := range []int32{2, 0, 1, 2} {
+				setDeploymentStatus(ctx, t, web, clustertest.Deployment("", "", 3, available, nil).Status)
+			}
+		})
+	})
+
+	t.Run("other namespace", func(t *testing.T) {
+		assertQuiet(t, "a deployment outside the view's namespaces", func() {
+			createDeployment(ctx, t, clustertest.Deployment("deploy-b", "web", 1, 1, map[string]string{"tier": "web"}))
+		})
+	})
+
+	t.Run("label change", func(t *testing.T) {
+		web.Labels = map[string]string{"tier": "db"}
+		if err := k8sClient.Update(ctx, web); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, 0, cvv1.DeploymentStatusCounts{})
+
+		web.Labels = map[string]string{"tier": "web"}
+		if err := k8sClient.Update(ctx, web); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, 1, cvv1.DeploymentStatusCounts{Degraded: 1},
+			cvv1.UnhealthyDeployment{Namespace: "deploy-a", Name: "web", Status: cluster.DeploymentDegraded})
+	})
+
+	t.Run("deletion", func(t *testing.T) {
+		if err := k8sClient.Delete(ctx, web); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, 0, cvv1.DeploymentStatusCounts{})
 	})
 }

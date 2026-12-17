@@ -32,6 +32,15 @@ func FuzzHandler(f *testing.F) {
 		{"namespaces/a.b/pods/web/events", ""},
 		{"nodes/node-1.example.com/events", ""},
 		{"namespaces/%2e%2e/pods/web/events", ""},
+		{"deployments", ""},
+		{"deployments", "view=front-in-default"},
+		{"deployments", "view=broken-deployments"},
+		{"namespaces/default/deployments/web", ""},
+		{"namespaces/default/deployments/web", "view=kube-system-only"},
+		{"namespaces/default/deployments/Bad_Name", ""},
+		{"namespaces/a.b/deployments/web", ""},
+		{"namespaces/default/deployments/web/events", ""},
+		{"namespaces/%2e%2e/deployments/web/events", ""},
 		{"stream", ""},
 		{"version", ""},
 		{"views", "x=" + strings.Repeat("a", 300)},
@@ -39,7 +48,7 @@ func FuzzHandler(f *testing.F) {
 		f.Add(seed.path, seed.query)
 	}
 
-	h := newTestServer(f, fixtures()...)
+	h := newTestServer(f, append(fixtures(), deploymentFixtures()...)...)
 
 	f.Fuzz(func(t *testing.T, path, query string) {
 		u, err := url.Parse("http://clusterview/api/" + path)
