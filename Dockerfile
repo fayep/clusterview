@@ -2,7 +2,7 @@
 
 # The build stage runs on the build platform and cross-compiles for TARGETOS/TARGETARCH. No
 # stage may RUN a target-architecture binary: multi-arch builds have no emulation.
-FROM --platform=$BUILDPLATFORM golang:1.26 AS build
+FROM --platform=$BUILDPLATFORM golang:1.27 AS build
 ARG TARGETOS TARGETARCH
 ARG VERSION=dev
 ARG COMMIT=unknown
